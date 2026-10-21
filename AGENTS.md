@@ -200,6 +200,7 @@ in `config.toml` so the choice survives restart.
 |---|---|
 | `weather` | Original layout — greeting + temp + condition + today's hi/lo + feels-like |
 | `air_quality` | Greeting + raw US AQI number (0–500) + category + PM2.5 μg/m³ + PM10 μg/m³ |
+| `pings` | 2×3 grid of ping/curl targets with green/red status + latency |
 
 Layout is identical across modes (same x/y/font/overlay) so flipping is
 a payload swap, not a layout rebuild. Background comes from
@@ -414,7 +415,7 @@ python scripts/render_offline.py --no-lhm --save-jpeg --out ./output
 python -m trofeo_vision.main --rate 4
 
 # Tray mode (recommended) — kills TRCC, launches in background, no console.
-# Right-click the TrofeoVision icon in the system tray for Pause/Resume/Quit.
+# Right-click the TrofeoVision icon in the system tray for Restart/Quit.
 .\start.bat
 
 # Continuous dry-run (loops at 1fps, saves frames)
@@ -435,9 +436,9 @@ system-tray icon — no console window appears.
 - Main thread: pystray's Windows message loop (blocks in `icon.run()`).
 - Render thread (daemon): sensors + renderer + USB push, same code path
   as `run_live()` in `main.py` minus the console signal handlers.
-- Pause/Resume uses a `threading.Event` — render thread blocks cheaply
-  between frames without busy-looping.
-- State machine: `starting → running ⇄ paused → stopped`; transitions
+- Restart: kills the process and relaunches elevated — see RESTART
+  below.
+- State machine: `starting → running → stopped`; transitions
   to `reconnecting` when USB push fails (typical after the PC sleeps
   and the device detaches), then auto-recovers to `running` once the
   device is re-claimed. True unrecoverable errors land in `error`.
@@ -450,12 +451,32 @@ system-tray icon — no console window appears.
   for the device at boot.
 
 **Tray menu:**
-- `Status: <state>` — read-only label, reflects current state.
-- `Pause` / `Resume` — toggleable, only one is visible at a time.
-- `Reconnecting — waiting for device…` — visible only while in
-  `reconnecting`, so the user sees why frames have stopped.
+- `Status: <state>` — read-only label; shows `reconnecting — waiting
+  for device` while in `reconnecting` so the user sees why frames
+  have stopped.
+- `Restart` — kills this process and relaunches the dashboard as
+  admin (see RESTART below). No Pause/Resume — the dashboard exists
+  to push frames continuously; display blanks whenever it stops.
 - `Open log folder` — opens `<repo>/logs/` in Explorer.
 - `Quit` — stops the render thread, closes USB, exits.
+
+**Restart** (`tray.py` → `_on_restart` / `_relaunch_elevated`):
+
+1. Spawns the NEW instance **before** exiting (nothing can spawn after
+   we die). The 2–3 s overlap is harmless — the new instance's USB
+   reconnect loop retries until the old process releases the device
+   (same recovery path as a TRCC race / sleep-wake gap).
+2. Preferred channel: `schtasks /Run /TN '\TrofeoVision'` — Task
+   Scheduler launches `start.bat` with RunLevel=HighestAvailable, so
+   the new instance is ALWAYS admin with **no UAC prompt**, even when
+   clicked from a non-elevated debug console.
+3. Fallback: ShellExecuteW `runas` on `start.bat` — silent when the
+   current process is already elevated (child inherits the admin
+   token), one UAC prompt otherwise (covers a missing task).
+4. Runs on a background thread so the tray menu never blocks; if the
+   spawn fails, the app stays up and surfaces
+   `error: restart failed — could not spawn a new process` in the
+   Status label so the user can try again.
 
 **Logging:** `<repo>/logs/trofeo_vision.log` (rotating, 1 MB × 3
 backups). No console output because `pythonw.exe` has no stdout.

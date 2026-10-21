@@ -6,8 +6,7 @@ and the user controls it from a right-click tray menu.
 
 Tray menu:
     Status: <state>          read-only label, reflects current state
-    Pause                   pauses frame pushes (visible only while running)
-    Resume                  resumes frame pushes (visible only while paused)
+    Restart                  kills this process + relaunches as admin
     Open log folder         opens ``<repo>/logs/`` in Explorer
     ─────
     Quit                    stops the render thread + closes USB + exits
@@ -18,6 +17,7 @@ since pythonw has no console to print to.
 
 from __future__ import annotations
 
+import ctypes
 import logging
 import logging.handlers
 import subprocess
@@ -39,11 +39,18 @@ from .sensors import SensorReader
 from .sensors_types import SensorSnapshot
 from .weather import WeatherClient, WeatherImages
 from .air_quality import AirQualityClient, AirQualityImages
+from .pings import PingsClient
+from .settings_dialog import open_settings
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 LOG_DIR = REPO_ROOT / "logs"
 LOG_FILE = LOG_DIR / "trofeo_vision.log"
+START_BAT = REPO_ROOT / "start.bat"
+# Registered autostart task (root folder) whose action is ``start.bat``
+# with RunLevel=HighestAvailable — the silent, always-admin relaunch
+# channel for Restart. See AGENTS.md → AUTOSTART.
+SCHEDULED_TASK_NAME = r"\TrofeoVision"
 
 
 log = logging.getLogger("trofeo_vision")
@@ -82,8 +89,8 @@ def setup_logging(verbose: bool = False) -> None:
 # ─────────────────────────────────────────────────────────────────────────────
 def build_icon(state: str = "running") -> Image.Image:
     """Generate a 64×64 RGBA tray icon: dark rounded square + USE/TEMP/PWR
-    dots + a small activity wave. State is reserved for future use
-    (e.g. dimming when paused); the icon is currently identical.
+    dots + a small activity wave. State is reserved for future use;
+    the icon is currently identical.
     """
     size = 64
     img = Image.new("RGBA", (size, size), (0, 0, 0, 0))
@@ -118,8 +125,6 @@ class TrayApp:
     Threading model:
         * Main thread: pystray's Windows message loop (blocks in icon.run()).
         * Render thread (daemon): drives sensors + renderer + USB push.
-        * Pause/Resume uses a threading.Event so the render thread can
-          block cheaply without busy-looping.
         * State changes go through ``_lock`` so the menu callbacks
           (running on the main thread) can't race the render thread.
     """
@@ -127,7 +132,6 @@ class TrayApp:
     STATE_STOPPED = "stopped"
     STATE_STARTING = "starting"
     STATE_RUNNING = "running"
-    STATE_PAUSED = "paused"
     STATE_RECONNECTING = "reconnecting"   # USB device dropped (e.g. PC sleep/wake) — retrying
     STATE_ERROR = "error"
 
@@ -137,7 +141,7 @@ class TrayApp:
     # forever producing thousands of identical log lines. After
     # BACKOFF_THRESHOLD consecutive ACCESS DENIEDs (~60 s @ 2 s), back off
     # to LONG_BACKOFF_S. After GIVEUP_THRESHOLD total cycles (~6 min),
-    # give up so the tray surfaces ERROR and the user can Force Refresh.
+    # give up so the tray surfaces ERROR and the user can Restart.
     ACCESS_DENIED_BACKOFF_THRESHOLD = 30
     ACCESS_DENIED_LONG_BACKOFF_S = 10.0
     ACCESS_DENIED_GIVEUP_THRESHOLD = 60
@@ -156,23 +160,19 @@ class TrayApp:
         # per frame; this field is the lock-protected source of truth for
         # the menu bullet state.
         self._top_tile_mode: str = cfg.top_tile.mode
-        # Pause event: set() = running, clear() = paused. Render loop
-        # waits on it before each frame.
-        self._pause_evt = threading.Event()
-        self._pause_evt.set()
         # Stop event: signals the render thread to exit.
         self._stop_evt = threading.Event()
         # Reconnect-log throttle: 0.0 means "no throttling yet, log the
         # next failure immediately". Updated in _open_with_reconnect.
         self._reconnect_last_log_at: float = 0.0
         # Consecutive ACCESS DENIED count for the watchdog. Reset on
-        # success or Force Refresh. Only errno-13 failures count — other
-        # errors (device not found, etc.) don't trigger escalation.
+        # success. Only errno-13 failures count — other errors (device
+        # not found, etc.) don't trigger escalation.
         self._access_denied_count: int = 0
-        # Force-refresh request: set from the tray menu callback, consumed
-        # + cleared by the render thread / reconnect loop. Setting it
-        # also kicks a fresh render thread if the previous one gave up.
-        self._force_refresh_evt = threading.Event()
+        # Restart-in-progress guard: set before spawning the relaunch,
+        # so a double-click can't spawn two new instances. Cleared only
+        # if the spawn itself failed (so the user can retry).
+        self._restarting = False
 
         self._render_thread: Optional[threading.Thread] = None
         self._sensors: Optional[SensorReader] = None
@@ -203,17 +203,7 @@ class TrayApp:
                 action=None,
                 enabled=False,
             ),
-            MenuItem("Pause",  self._on_pause,
-                     visible=lambda _: self._safe_state() == self.STATE_RUNNING),
-            MenuItem("Resume", self._on_resume,
-                     visible=lambda _: self._safe_state() == self.STATE_PAUSED),
-            MenuItem("Force Refresh", self._on_force_refresh,
-                     # Always visible except during initial startup so the
-                     # user can manually kick a fresh USB recovery at any
-                     # time — most useful when state is RECONNECTING or
-                     # ERROR/STUCK, but harmless from RUNNING (just causes
-                     # a brief blip as the driver closes + reopens).
-                     visible=lambda _: self._safe_state() != self.STATE_STARTING),
+            MenuItem("Restart", self._on_restart),
             Menu.SEPARATOR,
             # Top-tile selector. Radio items: pystray draws the active
             # choice with a bullet (●) so the user sees which payload
@@ -226,6 +216,11 @@ class TrayApp:
             MenuItem("Air Quality", lambda i, it: self._on_choose_top_tile("air_quality"),
                      radio=True,
                      checked=lambda _: self._safe_top_tile_mode() == "air_quality"),
+            MenuItem("Pings", lambda i, it: self._on_choose_top_tile("pings"),
+                     radio=True,
+                     checked=lambda _: self._safe_top_tile_mode() == "pings"),
+            Menu.SEPARATOR,
+            MenuItem("Settings…", self._on_settings),
             Menu.SEPARATOR,
             MenuItem("Open log folder", self._on_open_log),
             Menu.SEPARATOR,
@@ -262,7 +257,7 @@ class TrayApp:
             return "reconnecting — waiting for device"
         if state == self.STATE_ERROR:
             return f"error: {self._safe_state_error()}"
-        return state  # starting / running / paused / stopped
+        return state  # starting / running / stopped
 
     def _set_state(self, new_state: str, error_msg: str = "") -> None:
         with self._lock:
@@ -276,47 +271,6 @@ class TrayApp:
             self._icon.update_menu()
 
     # ── Menu callbacks (run on the main / UI thread) ──────────────────────
-    def _on_pause(self, _icon, _item) -> None:
-        if self._safe_state() != self.STATE_RUNNING:
-            return
-        self._pause_evt.clear()
-        self._set_state(self.STATE_PAUSED)
-        log.info("Paused")
-
-    def _on_resume(self, _icon, _item) -> None:
-        if self._safe_state() != self.STATE_PAUSED:
-            return
-        self._pause_evt.set()
-        self._set_state(self.STATE_RUNNING)
-        log.info("Resumed")
-
-    def _on_force_refresh(self, _icon, _item) -> None:
-        """User-initiated USB recovery from the tray menu.
-
-        Closes the current driver (releases any stale libusb handle from
-        a pre-suspend state), resets the ACCESS DENIED watchdog counter,
-        and triggers a fresh ``open()`` cycle. If the render thread had
-        already exited (e.g. the watchdog gave up), this also restarts
-        it so they don't need to Quit + relaunch.
-
-        Safe to click from any non-STARTING state:
-            - RUNNING       → brief blip, driver closes + reopens, push resumes
-            - RECONNECTING  → bypasses the current backoff, retries immediately
-            - PAUSED        → resets the counter so a subsequent Resume
-                              starts from a clean state
-            - ERROR/STUCK   → restarts the render thread with a fresh Driver
-        """
-        log.info("Force refresh requested from tray menu")
-        self._force_refresh_evt.set()
-        with self._lock:
-            thread_dead = (self._render_thread is None
-                           or not self._render_thread.is_alive())
-            state = self._state
-        if thread_dead and state in (self.STATE_ERROR, self.STATE_STOPPED):
-            log.info("Force refresh: render thread is stopped, restarting")
-            self._start_render_thread()
-        self._refresh_menu()
-
     def _on_choose_top_tile(self, mode: str) -> None:
         """Tray radio callback: switch the top tile between weather and
         air quality, persist the choice to config.toml.
@@ -325,7 +279,7 @@ class TrayApp:
         USB churn, no driver close/reopen, no restart. Persistence
         happens via ``Config.save()`` so the choice survives a relaunch.
         """
-        if mode not in ("weather", "air_quality"):
+        if mode not in ("weather", "air_quality", "pings"):
             log.warning("Ignoring unknown top-tile mode: %s", mode)
             return
         with self._lock:
@@ -340,6 +294,7 @@ class TrayApp:
                 usb=self.cfg.usb,
                 weather=self.cfg.weather,
                 air_quality=self.cfg.air_quality,
+                pings=self.cfg.pings,
                 top_tile=TopTileConfig(mode=mode),
                 greeting=self.cfg.greeting,
                 display=self.cfg.display,
@@ -353,6 +308,67 @@ class TrayApp:
                           "(the choice still applies for this session)")
         self._refresh_menu()
 
+    def _on_settings(self, _icon, _item) -> None:
+        """Open the Settings dialog on a dedicated thread.
+
+        pystray menu callbacks run on the Win32 message-loop thread and must
+        return quickly or the native context-menu stays modal-blocking
+        (which would freeze the tray menu AND the Tk window racing it for
+        input). Running the tkinter dialog on its own thread — with its own
+        Tk root + mainloop — avoids that deadlock entirely.
+        """
+        threading.Thread(target=self._open_settings_thread, daemon=True).start()
+
+    def _open_settings_thread(self) -> None:
+        try:
+            from .settings_dialog import open_settings
+            with self._lock:
+                cfg = self.cfg
+            new_cfg = open_settings(None, cfg)
+        except Exception:  # noqa: BLE001
+            log.exception("Settings dialog failed")
+            return
+        if new_cfg is None:
+            return
+        self._apply_settings(new_cfg)
+        self._refresh_menu()
+
+    def _apply_settings(self, new_cfg) -> None:
+        with self._lock:
+            self.cfg = new_cfg
+            self._top_tile_mode = new_cfg.top_tile.mode
+            try:
+                self.weather_client = WeatherClient(new_cfg.weather)
+            except Exception:  # noqa: BLE001
+                log.exception("Failed to rebuild weather client")
+            try:
+                self.air_quality_client = AirQualityClient(new_cfg.air_quality)
+            except Exception:  # noqa: BLE001
+                log.exception("Failed to rebuild air-quality client")
+            try:
+                self.pings_client = PingsClient(new_cfg.pings)
+            except Exception:  # noqa: BLE001
+                log.exception("Failed to rebuild pings client")
+            try:
+                assets_dir = (Path(new_cfg.weather.assets_dir)
+                              if new_cfg.weather.assets_dir
+                              else WeatherImages.default_assets_dir())
+                self.weather_images = WeatherImages(assets_dir)
+            except Exception:  # noqa: BLE001
+                log.exception("Failed to rebuild weather images")
+            try:
+                aq_assets_dir = (Path(new_cfg.air_quality.assets_dir)
+                                 if new_cfg.air_quality.assets_dir
+                                 else AirQualityImages.default_assets_dir())
+                self.air_quality_images = AirQualityImages(aq_assets_dir)
+            except Exception:  # noqa: BLE001
+                log.exception("Failed to rebuild air-quality images")
+        try:
+            new_cfg.save()
+        except Exception:  # noqa: BLE001
+            log.exception("Failed to persist settings to config.toml")
+        log.info("Settings applied (top tile mode -> %s)", new_cfg.top_tile.mode)
+
     def _on_open_log(self, _icon, _item) -> None:
         LOG_DIR.mkdir(parents=True, exist_ok=True)
         # explorer.exe opens the folder highlighted.
@@ -360,12 +376,102 @@ class TrayApp:
 
     def _on_quit(self, _icon, _item) -> None:
         log.info("Quit requested — stopping render thread")
-        # Unblock the render thread if it's currently paused.
         self._stop_evt.set()
-        self._pause_evt.set()
         # Stop is fired inside _render_loop's finally block via _stop_evt.
         if self._icon is not None:
             self._icon.stop()
+
+    # ── Restart (kill this process + relaunch elevated) ───────────────────
+    def _on_restart(self, _icon, _item) -> None:
+        """Tray 'Restart': relaunch this app as admin, then exit.
+
+        Ordering matters — the NEW instance is spawned BEFORE this
+        process exits, because nothing can spawn after we die. The
+        overlap is harmless: the new instance's USB reconnect loop
+        retries every 2 s until we release the device on exit (same
+        recovery path as a TRCC race at boot or a sleep/wake gap).
+
+        The whole sequence runs on a background thread so the tray
+        menu never blocks on ``schtasks`` (menu callbacks run on the
+        Win32 message-loop thread and must return quickly).
+        """
+        with self._lock:
+            if self._restarting:
+                return
+            self._restarting = True
+        log.info("Restart requested — relaunching elevated, then exiting")
+        threading.Thread(target=self._restart_thread, name="Restart",
+                         daemon=True).start()
+
+    def _restart_thread(self) -> None:
+        if not self._relaunch_elevated():
+            log.error("Restart: failed to launch a new instance — staying up")
+            with self._lock:
+                self._restarting = False
+            try:
+                self._set_state(
+                    self.STATE_ERROR,
+                    "restart failed — could not spawn a new process",
+                )
+            except Exception:  # noqa: BLE001
+                log.exception("Restart: error surfacing the failure state")
+            return
+        # New instance is (or will be) up — release USB and let this
+        # process die via the normal Quit path (graceful cleanup).
+        self._on_quit(None, None)
+
+    def _relaunch_elevated(self) -> bool:
+        """Spawn a fresh, admin-elevated instance of the dashboard.
+
+        Preferred channel: ``schtasks /Run`` on the registered autostart
+        task (``\\TrofeoVision``, RunLevel=HighestAvailable). Task
+        Scheduler starts ``start.bat`` elevated with NO UAC prompt —
+        even when this code runs non-elevated — and keeps every restart
+        on the exact canonical logon launch path (TRCC kill + detached
+        pythonw).
+
+        Fallback: ShellExecuteW with the ``runas`` verb on ``start.bat``.
+        Silent when this process is already elevated (the new console
+        inherits the full admin token); otherwise Windows shows one UAC
+        prompt. Covers a missing/renamed scheduled task.
+
+        Returns ``True`` only when a relaunch channel reported success.
+        """
+        # 1. Scheduled task — silent, always HighestAvailable.
+        try:
+            result = subprocess.run(
+                ["schtasks", "/Run", "/TN", SCHEDULED_TASK_NAME],
+                capture_output=True, text=True, timeout=15,
+                creationflags=subprocess.CREATE_NO_WINDOW,
+            )
+            if result.returncode == 0:
+                log.info("Restart: relaunched via scheduled task %s",
+                         SCHEDULED_TASK_NAME)
+                return True
+            detail = ((result.stderr or "") + (result.stdout or "")).strip()
+            log.info("Restart: schtasks /Run failed (rc=%d, %s) — "
+                     "falling back to direct launch",
+                     result.returncode, detail[:160])
+        except Exception:  # noqa: BLE001
+            log.exception("Restart: schtasks /Run failed — falling back "
+                          "to direct launch")
+        # 2. Direct fallback — runas on start.bat. SW_HIDE keeps the
+        #    transient cmd window from flashing; the bat spawns pythonw
+        #    detached anyway and the cmd exits immediately.
+        try:
+            rc = ctypes.windll.shell32.ShellExecuteW(
+                None, "runas", str(START_BAT), None, str(REPO_ROOT),
+                subprocess.SW_HIDE,
+            )
+            if rc > 32:
+                log.info("Restart: relaunched start.bat via runas")
+                return True
+            log.error("Restart: ShellExecuteW runas failed (rc=%s) — "
+                      "UAC declined or launch error", rc)
+            return False
+        except Exception:  # noqa: BLE001
+            log.exception("Restart: ShellExecuteW runas raised")
+            return False
 
     # ── Render thread ────────────────────────────────────────────────────
     def _start_render_thread(self) -> None:
@@ -387,16 +493,17 @@ class TrayApp:
             sensors = SensorReader(
                 interval=self.cfg.usb.sensor_refresh_seconds, enable_lhm=True,
             )
-            weather = WeatherClient(self.cfg.weather)
-            air_quality = AirQualityClient(self.cfg.air_quality)
+            self.weather_client = WeatherClient(self.cfg.weather)
+            self.air_quality_client = AirQualityClient(self.cfg.air_quality)
+            self.pings_client = PingsClient(self.cfg.pings)
             assets_dir = (Path(self.cfg.weather.assets_dir)
                           if self.cfg.weather.assets_dir
                           else WeatherImages.default_assets_dir())
-            weather_images = WeatherImages(assets_dir)
+            self.weather_images = WeatherImages(assets_dir)
             aq_assets_dir = (Path(self.cfg.air_quality.assets_dir)
                              if self.cfg.air_quality.assets_dir
                              else AirQualityImages.default_assets_dir())
-            air_quality_images = AirQualityImages(aq_assets_dir)
+            self.air_quality_images = AirQualityImages(aq_assets_dir)
             history = HistoryBuffer()
             renderer = Renderer(self.cfg.display.width, self.cfg.display.height)
             driver = Driver(jpeg_quality=self.cfg.display.jpeg_quality)
@@ -421,39 +528,6 @@ class TrayApp:
             # bit we need rather than import main (which pulls in argparse
             # + signal handlers designed for console mode).
             while not self._stop_evt.is_set():
-                # Block cheaply while paused; unblocked by _on_resume or
-                # _on_quit (which both set the event).
-                self._pause_evt.wait()
-                if self._stop_evt.is_set():
-                    break
-
-                # ── Force refresh ───────────────────────────────────────
-                # User-initiated from the tray menu. Close the driver to
-                # release any stale handle from a pre-suspend state, reset
-                # the ACCESS DENIED watchdog, then fall into the normal
-                # reconnect path. Doing this proactively (instead of
-                # waiting for the next push to fail) keeps the blip short.
-                if self._force_refresh_evt.is_set():
-                    self._force_refresh_evt.clear()
-                    log.info("Force refresh — closing USB device and reconnecting")
-                    self._access_denied_count = 0
-                    try:
-                        driver.close()
-                    except Exception:
-                        log.exception("Force refresh: error closing driver")
-                    self._set_state(self.STATE_RECONNECTING,
-                                    "force refresh from tray menu")
-                    if not self._open_with_reconnect(
-                            driver, self.RECONNECT_BACKOFF_S):
-                        return
-                    try:
-                        self._set_state(self.STATE_RUNNING)
-                    except Exception:  # noqa: BLE001
-                        log.exception(
-                            "Force refresh: post-reconnect set_state failed",
-                        )
-                    continue  # skip the per-frame sleep + skip a frame
-
                 # ── Power events ────────────────────────────────────────
                 # Check suspend/resume between frames. Suspend fires BEFORE
                 # the USB stack goes down, so we can release the device
@@ -498,7 +572,7 @@ class TrayApp:
                     if (not hasattr(snap.weather, "available")
                             or not snap.weather.available):
                         try:
-                            fresh_weather = weather.get()
+                            fresh_weather = self.weather_client.get()
                         except Exception as e:  # noqa: BLE001
                             log.warning("Weather get() raised (%s) — "
                                         "keeping previous value", e)
@@ -509,11 +583,12 @@ class TrayApp:
                             net=snap.net,
                             weather=fresh_weather,
                             air_quality=snap.air_quality,
+                            pings=snap.pings,
                         )
                     if (not hasattr(snap.air_quality, "available")
                             or not snap.air_quality.available):
                         try:
-                            fresh_aq = air_quality.get()
+                            fresh_aq = self.air_quality_client.get()
                         except Exception as e:  # noqa: BLE001
                             log.warning("Air quality get() raised (%s) — "
                                         "keeping previous value", e)
@@ -524,6 +599,23 @@ class TrayApp:
                             net=snap.net,
                             weather=snap.weather,
                             air_quality=fresh_aq,
+                            pings=snap.pings,
+                        )
+                    if (not hasattr(snap.pings, "available")
+                            or not snap.pings.available):
+                        try:
+                            fresh_pings = self.pings_client.get()
+                        except Exception as e:  # noqa: BLE001
+                            log.warning("Pings get() raised (%s) — "
+                                        "keeping previous value", e)
+                            fresh_pings = snap.pings
+                        snap = SensorSnapshot(
+                            timestamp=snap.timestamp,
+                            cpu=snap.cpu, gpu=snap.gpu, mem=snap.mem,
+                            net=snap.net,
+                            weather=snap.weather,
+                            air_quality=snap.air_quality,
+                            pings=fresh_pings,
                         )
                     history.push(snap)
                     # self.cfg.top_tile.mode is the source of truth — it
@@ -533,10 +625,10 @@ class TrayApp:
                         snap,
                         history=history,
                         greeting_name=self.cfg.greeting.name,
-                        weather_images=weather_images,
+                        weather_images=self.weather_images,
                         theme_cfg=self.cfg.theme,
                         top_tile_mode=self.cfg.top_tile.mode,
-                        air_quality_images=air_quality_images,
+                        air_quality_images=self.air_quality_images,
                     )
                     jpeg = driver.encode_jpeg(renderer.image)
                     stats = driver.push_frame(jpeg)
@@ -574,7 +666,7 @@ class TrayApp:
                     # Fall through to the interruptible sleep below so a
                     # persistently failing frame can't hot-spin the loop.
 
-                # Sleep but stay responsive to stop/pause.
+                # Sleep but stay responsive to stop.
                 self._interruptible_sleep(sleep_s)
 
         except Exception as e:  # noqa: BLE001
@@ -602,25 +694,8 @@ class TrayApp:
         Logging is throttled to once every 30 s so an hour of retries
         doesn't produce 1800 identical log lines. State flips and the
         ``_wait_or_stop`` sleep still happen on every retry.
-
-        Force-refresh: ``_force_refresh_evt`` is checked at the top of
-        each loop iteration. Setting it (from the tray menu) resets the
-        ACCESS DENIED watchdog, closes the driver to release any stale
-        handle, and falls through to a fresh ``driver.open()`` attempt
-        without waiting for the current backoff.
         """
         while not self._stop_evt.is_set():
-            # Force-refresh: user wants a fresh attempt RIGHT NOW.
-            if self._force_refresh_evt.is_set():
-                self._force_refresh_evt.clear()
-                log.info("Force refresh — resetting USB recovery state")
-                self._access_denied_count = 0
-                try:
-                    driver.close()
-                except Exception:
-                    log.debug("Force refresh: driver.close() raised",
-                              exc_info=True)
-
             try:
                 driver.open()
             except DriverError as e:
@@ -661,8 +736,8 @@ class TrayApp:
                     log.warning(
                         "USB ACCESS DENIED %dx — escalating backoff to "
                         "%.1fs (was %.1fs). Likely stale libusb handle "
-                        "from post-suspend; if this persists, Force "
-                        "Refresh from the tray menu or Quit + relaunch.",
+                        "from post-suspend; if this persists, Restart "
+                        "from the tray menu or Quit + relaunch.",
                         self._access_denied_count, current_backoff, backoff_s,
                     )
 
@@ -678,7 +753,7 @@ class TrayApp:
                     log.error(
                         "USB unreachable after %d ACCESS DENIED attempts "
                         "(~%d min). Giving up — stale handle suspected. "
-                        "Use 'Force Refresh' in the tray menu, or Quit "
+                        "Use 'Restart' in the tray menu, or Quit "
                         "and relaunch via start.bat / the TrofeoVision "
                         "scheduled task.",
                         self._access_denied_count, elapsed_min,
@@ -686,7 +761,7 @@ class TrayApp:
                     self._set_state(
                         self.STATE_ERROR,
                         f"USB unreachable after {self._access_denied_count} "
-                        "ACCESS DENIED attempts. Force Refresh or Quit + "
+                        "ACCESS DENIED attempts. Restart or Quit + "
                         "relaunch.",
                     )
                     return False
@@ -707,8 +782,8 @@ class TrayApp:
         the stop event fired during the wait.
 
         Unlike ``_interruptible_sleep``, this only watches the *stop*
-        event — reconnect backoff should keep trying even while the user
-        has the app paused, so the next resume picks up immediately.
+        event — reconnect backoff keeps trying until stop or the
+        watchdog gives up; there is no separate pause condition.
         """
         step = 0.1
         elapsed = 0.0
@@ -720,17 +795,17 @@ class TrayApp:
         return self._stop_evt.is_set()
 
     def _interruptible_sleep(self, seconds: float) -> None:
-        """Sleep ``seconds`` but wake immediately if stop or pause flips.
+        """Sleep ``seconds`` but wake immediately if stop flips.
 
-        Split into small chunks so Quit and Pause feel instant. Polling
-        at 50 ms is cheap (vs. the 250 ms frame interval) and gives the
-        main thread a sub-frame window to react.
+        Split into small chunks so Quit feels instant. Polling at 50 ms
+        is cheap (vs. the 250 ms frame interval) and gives the main
+        thread a sub-frame window to react.
         """
         step = 0.05
         end_at = seconds
         elapsed = 0.0
         while elapsed < end_at:
-            if self._stop_evt.is_set() or not self._pause_evt.is_set():
+            if self._stop_evt.is_set():
                 return
             time.sleep(step)
             elapsed += step
@@ -747,6 +822,11 @@ class TrayApp:
                 self._sensors.stop()
         except Exception:  # noqa: BLE001
             log.exception("Error stopping sensors")
+        try:
+            if getattr(self, "pings_client", None) is not None:
+                self.pings_client.stop()
+        except Exception:  # noqa: BLE001
+            log.exception("Error stopping pings client")
         try:
             self._power.stop()
         except Exception:  # noqa: BLE001
@@ -771,6 +851,5 @@ class TrayApp:
             icon.run()
         finally:
             self._stop_evt.set()
-            self._pause_evt.set()
             self._stop_render_thread()
             self._cleanup()

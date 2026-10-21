@@ -34,6 +34,8 @@ from trofeo_vision.air_quality import (  # noqa: E402
     AirQualityClient,
     AirQualityImages,
 )
+from trofeo_vision.pings import PingsClient  # noqa: E402
+from trofeo_vision.sensors_types import PingsStats  # noqa: E402
 
 
 def main() -> int:
@@ -45,7 +47,7 @@ def main() -> int:
     p.add_argument("--out", type=Path, default=ROOT / "output")
     p.add_argument("--theme", choices=("auto", "light", "dark"),
                    help="Override theme mode from config (default: use config).")
-    p.add_argument("--top-tile", choices=("weather", "air_quality"),
+    p.add_argument("--top-tile", choices=("weather", "air_quality", "pings"),
                    help="Override top-tile mode from config (default: use config).")
     args = p.parse_args()
 
@@ -68,6 +70,7 @@ def main() -> int:
     sensors = SensorReader(interval=0.5, enable_lhm=not args.no_lhm)
     weather = WeatherClient(cfg.weather)
     air_quality = AirQualityClient(cfg.air_quality)
+    pings = PingsClient(cfg.pings)
     weather_assets = (Path(cfg.weather.assets_dir) if cfg.weather.assets_dir
                       else WeatherImages.default_assets_dir())
     aq_assets = (Path(cfg.air_quality.assets_dir) if cfg.air_quality.assets_dir
@@ -99,6 +102,7 @@ def main() -> int:
                     net=snap.net,
                     weather=fresh_weather,
                     air_quality=snap.air_quality,
+                    pings=snap.pings,
                 )
             if not snap.air_quality.available:
                 try:
@@ -112,6 +116,21 @@ def main() -> int:
                     net=snap.net,
                     weather=snap.weather,
                     air_quality=fresh_aq,
+                    pings=snap.pings,
+                )
+            if not snap.pings.available:
+                try:
+                    fresh_pings = pings.get()
+                except Exception as e:  # noqa: BLE001
+                    print(f"pings get() raised ({e}) — keeping previous value")
+                    fresh_pings = snap.pings
+                snap = SensorSnapshot(
+                    timestamp=snap.timestamp,
+                    cpu=snap.cpu, gpu=snap.gpu, mem=snap.mem,
+                    net=snap.net,
+                    weather=snap.weather,
+                    air_quality=snap.air_quality,
+                    pings=fresh_pings,
                 )
             history.push(snap)
             renderer.render(snap, history=history,
@@ -135,6 +154,10 @@ def main() -> int:
         pass
     finally:
         sensors.stop()
+        try:
+            pings.stop()
+        except Exception:
+            pass
     return 0
 
 

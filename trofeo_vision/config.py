@@ -74,16 +74,46 @@ class AirQualityConfig:
 
 
 @dataclass(frozen=True)
+class PingsConfig:
+    """Ping/curl targets shown by the "pings" top tile.
+
+    Targets are plain dicts (TOML ``[[pings.targets]]`` array-of-tables)
+    rather than a nested dataclass so serialization stays trivial. Each
+    target dict carries:
+
+        name             : label shown on the tile
+        type             : "ping" | "curl"
+        host             : ICMP host (``type = "ping"``)
+        url              : HTTP(S) URL (``type = "curl"``)
+        headers          : dict of extra request headers (curl only)
+        timeout_s        : per-check timeout in seconds (float, default 3.0)
+        refresh_seconds  : per-target cadence; falls back to the global
+                           ``refresh_seconds`` above when absent
+        method           : HTTP method (curl only, default "GET")
+        expected_status  : curl only, int; ``0`` (the default) means any
+                           2xx counts as up, otherwise this exact code
+
+    Validation lives in the client (``pings.py``) — unknown/extra keys are
+    tolerated here so hand-edited configs don't crash the loader.
+    """
+
+    enabled: bool = True
+    refresh_seconds: int = 30
+    targets: list[dict] = field(default_factory=list)
+
+
+@dataclass(frozen=True)
 class TopTileConfig:
     """Which payload the top tile shows.
 
     ``mode`` is one of:
         "weather"     — greeting + weather (the original layout).
         "air_quality" — greeting + air quality (AQI + PM2.5/PM10).
+        "pings"       — greeting + up/down state of the ping/curl targets.
 
     Tray menu flips this and persists to config.toml.
     """
-    mode: str = "weather"  # weather | air_quality
+    mode: str = "weather"  # weather | air_quality | pings
 
 
 @dataclass(frozen=True)
@@ -127,6 +157,7 @@ class Config:
     usb: UsbConfig = field(default_factory=UsbConfig)
     weather: WeatherConfig = field(default_factory=WeatherConfig)
     air_quality: AirQualityConfig = field(default_factory=AirQualityConfig)
+    pings: PingsConfig = field(default_factory=PingsConfig)
     top_tile: TopTileConfig = field(default_factory=TopTileConfig)
     greeting: GreetingConfig = field(default_factory=GreetingConfig)
     display: DisplayConfig = field(default_factory=DisplayConfig)
@@ -153,12 +184,13 @@ class Config:
         if not raw_aq.get("country"):
             raw_aq["country"] = weather.country
         air_quality = AirQualityConfig(**raw_aq)
+        pings = PingsConfig(**data.get("pings", {}))
         top_tile = TopTileConfig(**data.get("top_tile", {}))
         greeting = GreetingConfig(**data.get("greeting", {}))
         display = DisplayConfig(**data.get("display", {}))
         theme = ThemeConfig(**data.get("theme", {}))
         return cls(usb=usb, weather=weather, air_quality=air_quality,
-                   top_tile=top_tile, greeting=greeting,
+                   pings=pings, top_tile=top_tile, greeting=greeting,
                    display=display, theme=theme)
 
     def save(self, path: Path | None = None) -> Path:
@@ -235,10 +267,72 @@ class Config:
             f"# assets_dir = \"{a.assets_dir}\"   # leave blank to use <repo>/assets/air_quality/",
         ])
 
+        # ── pings ────────────────────────────────────────────────────
+        p = self.pings
+
+        def ping_body(target: dict) -> list[str]:
+            """Render one target's keys as TOML lines (no table header)."""
+            kind = str(target.get("type", "ping")).lower()
+            body = [
+                f'name = "{target.get("name", "")}"',
+                f'type = "{kind}"',
+            ]
+            if kind == "curl":
+                body.append(f'url = "{target.get("url", "")}"')
+                body.append(f'method = "{target.get("method", "GET")}"')
+                body.append(f'expected_status = {int(target.get("expected_status", 0))}')
+            else:
+                body.append(f'host = "{target.get("host", "")}"')
+            headers = target.get("headers") or {}
+            rendered = ", ".join(f'"{k}" = "{v}"' for k, v in headers.items())
+            body.append(f"headers = {{ {rendered} }}" if rendered else "headers = {}")
+            body.append(f'timeout_s = {float(target.get("timeout_s", 3.0))}')
+            body.append(
+                f'refresh_seconds = {int(target.get("refresh_seconds", p.refresh_seconds))}'
+            )
+            return body
+
+        def ping_block(target: dict, *, commented: bool = False,
+                       blank: bool = True) -> None:
+            """Append a [[pings.targets]] array-of-tables entry."""
+            prefix = "# " if commented else ""
+            if blank:
+                lines.append("")
+            lines.append(f"{prefix}[[pings.targets]]")
+            for body_line in ping_body(target):
+                lines.append(prefix + body_line)
+
+        section("pings", [
+            f"enabled = {str(p.enabled).lower()}",
+            "# Each target is checked in the background and shown in the top",
+            '# tile when [top_tile].mode = "pings". Add one [[pings.targets]]',
+            "# block per target (see the examples below).",
+            f"refresh_seconds = {p.refresh_seconds}   # default cadence, seconds",
+        ])
+        if p.targets:
+            for target in p.targets:
+                ping_block(target)
+        else:
+            lines.append("")
+            lines.append("# Example targets (uncomment and edit to enable):")
+            ping_block(
+                {"name": "Gateway", "type": "ping", "host": "1.1.1.1",
+                 "timeout_s": 3.0},
+                commented=True, blank=False,
+            )
+            ping_block(
+                {"name": "API", "type": "curl", "url": "https://example.com/health",
+                 "method": "GET", "expected_status": 0,
+                 "headers": {"Authorization": "Bearer <token>"},
+                 "timeout_s": 5.0, "refresh_seconds": 60},
+                commented=True,
+            )
+
         # ── top_tile ─────────────────────────────────────────────────
         section("top_tile", [
             '# "weather" → greeting + weather (the original layout).',
             '# "air_quality" → greeting + AQI + PM2.5/PM10.',
+            '# "pings" → greeting + up/down state of [[pings.targets]].',
             '# The tray menu flips this; the choice is persisted here.',
             f'mode = "{self.top_tile.mode}"',
         ], header="Top tile selection (flipped from the tray menu).")

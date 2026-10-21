@@ -180,6 +180,46 @@ class AirQualityStats:
 
 
 @dataclass(frozen=True)
+class PingResult:
+    """Outcome of one ping/curl check against a single configured target.
+
+    ``kind`` mirrors the target's ``type`` ("ping" | "curl"); ``target`` is
+    the host or URL that was checked. ``ok`` is the up/down verdict (ping =
+    reachable, curl = expected HTTP status). ``latency_ms`` is the measured
+    round-trip in milliseconds (``0.0`` when unknown), and ``status_code``
+    is the HTTP status for curl targets (``0`` for ping or on failure).
+    ``checked_at`` is the ``time.time()`` of the completed check.
+    """
+
+    name: str = ""
+    kind: str = ""                  # "ping" | "curl"
+    target: str = ""                # host (ping) or url (curl)
+    ok: bool = False
+    latency_ms: float = 0.0
+    status_code: int = 0            # HTTP status (curl only; 0 when N/A)
+    error: str = ""
+    checked_at: float = 0.0         # time.time() of the last check
+
+
+@dataclass(frozen=True)
+class PingsStats:
+    """Latest snapshot of all ping/curl targets — mirrors ``WeatherStats``.
+
+    Populated by ``PingsClient``'s background refresh thread. ``available``
+    turns True once at least one check has completed (even if every target
+    is down); ``error`` carries a client-level failure (e.g. all targets
+    unreachable) and is empty on the happy path. ``last_check`` is the
+    ``time.time()`` of the most recent completed check, or ``0.0`` before
+    the first one lands.
+    """
+
+    available: bool = False
+    targets: list[PingResult] = field(default_factory=list)
+    error: str = ""
+    last_check: float = 0.0
+
+
+@dataclass(frozen=True)
 class SensorSnapshot:
     """All live data needed to render one frame."""
 
@@ -190,3 +230,4 @@ class SensorSnapshot:
     net: NetStats = field(default_factory=NetStats)
     weather: WeatherStats = field(default_factory=WeatherStats)
     air_quality: AirQualityStats = field(default_factory=AirQualityStats)
+    pings: PingsStats = field(default_factory=PingsStats)

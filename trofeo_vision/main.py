@@ -25,9 +25,10 @@ from .driver import Driver, DriverError
 from .history import HistoryBuffer
 from .renderer import Renderer
 from .sensors import SensorReader
-from .sensors_types import SensorSnapshot, WeatherStats, AirQualityStats
+from .sensors_types import SensorSnapshot, WeatherStats, AirQualityStats, PingsStats
 from .weather import WeatherClient, WeatherImages
 from .air_quality import AirQualityClient, AirQualityImages
+from .pings import PingsClient
 
 
 log = logging.getLogger("trofeo_vision")
@@ -82,8 +83,17 @@ def _safe_air_quality_get(air_quality: AirQualityClient,
         return fallback
 
 
+def _safe_pings_get(pings: PingsClient, fallback: PingsStats) -> PingsStats:
+    try:
+        return pings.get()
+    except Exception as e:  # noqa: BLE001
+        log.warning("Pings get() raised (%s) — keeping previous value", e)
+        return fallback
+
+
 def snapshot_with_weather(sensors: SensorReader, weather: WeatherClient,
-                          air_quality: AirQualityClient) -> SensorSnapshot:
+                          air_quality: AirQualityClient,
+                          pings: PingsClient) -> SensorSnapshot:
     snap = sensors.snapshot
     if not isinstance(snap.weather, WeatherStats) or not snap.weather.available:
         snap = SensorSnapshot(
@@ -92,6 +102,7 @@ def snapshot_with_weather(sensors: SensorReader, weather: WeatherClient,
             net=snap.net,
             weather=_safe_weather_get(weather, snap.weather),
             air_quality=snap.air_quality,
+            pings=snap.pings,
         )
     if not isinstance(snap.air_quality, AirQualityStats) or not snap.air_quality.available:
         snap = SensorSnapshot(
@@ -100,6 +111,16 @@ def snapshot_with_weather(sensors: SensorReader, weather: WeatherClient,
             net=snap.net,
             weather=snap.weather,
             air_quality=_safe_air_quality_get(air_quality, snap.air_quality),
+            pings=snap.pings,
+        )
+    if not isinstance(snap.pings, PingsStats) or not snap.pings.available:
+        snap = SensorSnapshot(
+            timestamp=snap.timestamp,
+            cpu=snap.cpu, gpu=snap.gpu, mem=snap.mem,
+            net=snap.net,
+            weather=snap.weather,
+            air_quality=snap.air_quality,
+            pings=_safe_pings_get(pings, snap.pings),
         )
     return snap
 
@@ -109,6 +130,7 @@ def run_dry(args, cfg: Config) -> int:
     sensors = SensorReader(interval=cfg.usb.sensor_refresh_seconds, enable_lhm=not args.no_lhm)
     weather = WeatherClient(cfg.weather)
     air_quality = AirQualityClient(cfg.air_quality)
+    pings = PingsClient(cfg.pings)
     weather_images = _make_weather_images(cfg)
     air_quality_images = _make_air_quality_images(cfg)
     history = HistoryBuffer()
@@ -116,7 +138,7 @@ def run_dry(args, cfg: Config) -> int:
     try:
         if args.once:
             time.sleep(0.5)
-            snap = snapshot_with_weather(sensors, weather, air_quality)
+            snap = snapshot_with_weather(sensors, weather, air_quality, pings)
             history.push(snap)
             r = Renderer(cfg.display.width, cfg.display.height)
             img = r.render(snap, history=history,
@@ -140,7 +162,7 @@ def run_dry(args, cfg: Config) -> int:
         log.info("Dry-run at %.1f fps, saving frames to %s", rate, args.out_dir)
         idx = 0
         while True:
-            snap = snapshot_with_weather(sensors, weather, air_quality)
+            snap = snapshot_with_weather(sensors, weather, air_quality, pings)
             history.push(snap)
             r = Renderer(cfg.display.width, cfg.display.height)
             r.render(snap, history=history,
@@ -158,6 +180,10 @@ def run_dry(args, cfg: Config) -> int:
         pass
     finally:
         sensors.stop()
+        try:
+            pings.stop()
+        except Exception:
+            pass
     return 0
 
 
@@ -165,6 +191,7 @@ def run_live(args, cfg: Config) -> int:
     sensors = SensorReader(interval=cfg.usb.sensor_refresh_seconds, enable_lhm=not args.no_lhm)
     weather = WeatherClient(cfg.weather)
     air_quality = AirQualityClient(cfg.air_quality)
+    pings = PingsClient(cfg.pings)
     weather_images = _make_weather_images(cfg)
     air_quality_images = _make_air_quality_images(cfg)
     history = HistoryBuffer()
@@ -194,7 +221,7 @@ def run_live(args, cfg: Config) -> int:
     try:
         if args.once:
             time.sleep(0.5)  # let one sensor tick happen
-            snap = snapshot_with_weather(sensors, weather, air_quality)
+            snap = snapshot_with_weather(sensors, weather, air_quality, pings)
             history.push(snap)
             renderer.render(snap, history=history,
                             greeting_name=cfg.greeting.name,
@@ -215,7 +242,7 @@ def run_live(args, cfg: Config) -> int:
         log.info("Pushing frames at %.1f fps", rate)
         while not stop["flag"]:
             try:
-                snap = snapshot_with_weather(sensors, weather, air_quality)
+                snap = snapshot_with_weather(sensors, weather, air_quality, pings)
                 history.push(snap)
                 renderer.render(snap, history=history,
                                 greeting_name=cfg.greeting.name,
@@ -260,6 +287,10 @@ def run_live(args, cfg: Config) -> int:
     finally:
         driver.close()
         sensors.stop()
+        try:
+            pings.stop()
+        except Exception:
+            pass
     return 0
 
 

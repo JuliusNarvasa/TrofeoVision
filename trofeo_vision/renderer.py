@@ -1030,6 +1030,210 @@ def draw_air_quality_tile(image: Image.Image, draw: ImageDraw.ImageDraw,
           font=hilo_font, fill=C.GREET_DIM)
 
 
+# Status-dot colors (fixed, not theme-swapped — the dot *is* the signal).
+_PING_DOT_UP = (72, 200, 125)
+_PING_DOT_DOWN = (230, 90, 90)
+_PING_DOT_PENDING = (160, 160, 165)
+
+
+def _ping_card_is_light() -> bool:
+    """True when the active theme's card fill is light (luma > 128).
+
+    The status dots above are deliberately theme-fixed, but *text* on this
+    tile needs contrast against ``C.CARD`` which flips between themes.
+    """
+    card = C.CARD
+    luma = (card[0] * 299 + card[1] * 587 + card[2] * 114) // 1000
+    return luma > 128
+
+
+def _ping_up_text_color():
+    """Green tint for 'N up' — deeper green on light cards, bright on dark."""
+    return (44, 152, 94) if _ping_card_is_light() else (118, 216, 150)
+
+
+def _ping_down_text_color():
+    """Dim-red tint for error detail lines — readable on both palettes."""
+    return (182, 62, 62) if _ping_card_is_light() else (238, 150, 150)
+
+
+def _ping_fit(draw, text, font, max_w: int) -> str:
+    """Hard-clip ``text`` to ``max_w`` px wide with a trailing ellipsis."""
+    text = str(text)
+    if not text or _text_wh(draw, text, font)[0] <= max_w:
+        return text
+    while text and _text_wh(draw, text + "…", font)[0] > max_w:
+        text = text[:-1]
+    return text + "…"
+
+
+def draw_pings_tile(image: Image.Image, draw: ImageDraw.ImageDraw,
+                    x: int, y: int, w: int, h: int,
+                    snapshot: SensorSnapshot,
+                    greeting_name: str) -> None:
+    """Top tile showing a 2×3 grid of ping/curl targets.
+
+    Layout (metrics tuned for the 414×268 slot, but every size derives
+    from ``x/y/w/h`` so other slots keep working):
+
+        y+ 40   PINGS                     (baseline)
+        y+ 62   6 targets · 3 up          (baseline; up-count is green)
+        y+ 75   ── thin divider ────────
+        y+ 87   target grid — rows vertically
+                centered between divider and footer
+        y+h-16  Last check 11:33:20       (baseline, bottom-anchored)
+
+    Each cell is at most two lines: dot + name with the latency
+    right-aligned on the *name* line, plus a second line that only exists
+    when something is wrong ("checking…" / error text). Every string is
+    hard-clipped to its own column, so long errors never bleed into the
+    neighbouring cell or off the card edge.
+    """
+    radius = 14
+    pings = getattr(snapshot, "pings", None)
+    targets = list(getattr(pings, "targets", []) or []) if pings is not None else []
+    total = len(targets)
+    shown = targets[:6]
+    up_count = sum(1 for t in targets if getattr(t, "ok", False))
+    checked = bool(getattr(pings, "available", False))
+
+    draw.rounded_rectangle((x, y, x + w, y + h), radius=radius,
+                           fill=C.CARD, outline=C.CARD_EDGE, width=1)
+
+    if total == 0:
+        accent = C.CARD_EDGE
+    elif not checked:
+        accent = _PING_DOT_PENDING
+    elif up_count == total:
+        accent = _PING_DOT_UP
+    else:
+        accent = _PING_DOT_DOWN
+    draw.rounded_rectangle((x + 2, y + 2, x + w - 2, y + h - 2),
+                           radius=radius - 2, outline=accent, width=2)
+
+    title_font = _font(SEGOE, T.GREETING)   # 30 — "PINGS"
+    sub_font = _font(SEGOE, T.GREET_LOC)    # 18 — summary line
+    row_font = _font(SEGOE, T.GREET_LOC)    # 18 — target names
+    lat_font = _font(SEGOE, T.FOOTER)       # 14 — latency / footer stamp
+    err_font = _font(SEGOE, 15)             # detail line (only on problems)
+
+    pad_x = 20
+    title_base = y + 40
+    sub_base = y + 62
+
+    _text(draw, (x + pad_x, title_base), "PINGS",
+          font=title_font, fill=C.TITLE, anchor="ls")
+
+    if total == 0:
+        _text(draw, (x + pad_x, sub_base), "No targets configured",
+              font=sub_font, fill=C.LABEL, anchor="ls")
+        _text(draw, (x + pad_x, y + 92), "Open Settings... to add some",
+              font=err_font, fill=C.VALUE_DIM, anchor="ls")
+    else:
+        # Summary line as one type system: muted head, then status-tinted
+        # tail segments — all up → "6 up" in green; mixed → "3 up" (dim)
+        # plus "3 down" (dim red) so the mix is visible at a glance;
+        # unchecked → muted "checking…".
+        head = "{} target{}  ·  ".format(total, "s" if total != 1 else "")
+        sep = "  ·  "
+        if not checked:
+            segments = [(head, C.LABEL), ("checking…", C.VALUE_DIM)]
+        else:
+            down_count = total - up_count
+            segments = [(head, C.LABEL)]
+            if down_count == 0:
+                segments.append(("{} up".format(up_count),
+                                 _ping_up_text_color()))
+            else:
+                if up_count:
+                    segments.append(("{} up".format(up_count), C.VALUE_DIM))
+                segments.append((sep + "{} down".format(down_count),
+                                 _ping_down_text_color()))
+        seg_x = x + pad_x
+        for seg_text, seg_fill in segments:
+            _text(draw, (seg_x, sub_base), seg_text,
+                  font=sub_font, fill=seg_fill, anchor="ls")
+            seg_x += _text_wh(draw, seg_text, sub_font)[0]
+
+    if total > 0:
+        gut = 16
+        col_w = (w - pad_x * 2 - gut) // 2
+
+        # ── body: thin divider under the header, grid rows spread evenly
+        #      in the space between divider and footer ──
+        divider_y = y + 75
+        draw.line((x + pad_x, divider_y, x + w - pad_x, divider_y),
+                  fill=C.DIVIDER, width=1)
+
+        grid_top = y + 87
+        body_bottom = y + h - 34        # keep clear of the footer text
+        rows = (len(shown) + 1) // 2
+        row_h = max(40, min(52, (body_bottom - grid_top) // rows))
+        block_h = row_h * rows
+        grid_y = grid_top + max(0, (body_bottom - grid_top - block_h) // 2)
+
+        for i, t in enumerate(shown):
+            col, row = i % 2, i // 2
+            cx = x + pad_x + col * (col_w + gut)
+            cy = grid_y + row * row_h
+            ok = bool(getattr(t, "ok", False))
+            dot_color = (_PING_DOT_PENDING if not checked
+                         else _PING_DOT_UP if ok else _PING_DOT_DOWN)
+            # Dot rides the name line's cap height (baseline cy + 20).
+            draw.ellipse((cx, cy + 9, cx + 10, cy + 19), fill=dot_color)
+
+            name = str(getattr(t, "name", "") or getattr(t, "target", "")) or "?"
+            name_x = cx + 18
+            name_right = cx + col_w
+            lat_text = ""
+            if checked and ok:
+                # Latency only — the raw HTTP status code was dropped as
+                # noise; up cells stay a clean "name .... 12 ms" pair.
+                lat_text = "{:.0f} ms".format(
+                    float(getattr(t, "latency_ms", 0.0) or 0.0))
+            if lat_text:
+                # Reserve room for the right-aligned latency, THEN clip
+                # the name, so the two never collide inside the column.
+                lat_w = _text_wh(draw, lat_text, lat_font)[0]
+                name_right -= lat_w + 10
+                _text(draw, (cx + col_w, cy + 20), lat_text,
+                      font=lat_font, fill=C.VALUE_DIM, anchor="rs")
+            _text(draw, (name_x, cy + 20),
+                  _ping_fit(draw, name, row_font, name_right - name_x),
+                  font=row_font, fill=C.TITLE, anchor="ls")
+
+            # Second line — only when there is something to say.
+            if not checked:
+                info, info_fill = "checking…", C.VALUE_DIM
+            elif not ok:
+                info = str(getattr(t, "error", "") or "down").replace("\n", " ")
+                info = _ping_fit(draw, info, err_font, col_w - 18)
+                info_fill = _ping_down_text_color()
+            else:
+                info, info_fill = "", None
+            if info:
+                _text(draw, (name_x, cy + 40), info,
+                      font=err_font, fill=info_fill, anchor="ls")
+
+        # ── footer: bottom-anchored (baseline) so it never clips ──
+        more = "… +{} more".format(total - 6) if total > 6 else ""
+        stamp = _last_check_text(pings) if checked else ""
+        footer = "  ·  ".join(s for s in (more, stamp) if s)
+        if footer:
+            _text(draw, (x + pad_x, y + h - 16), footer,
+                  font=lat_font, fill=C.VALUE_DIM, anchor="ls")
+
+
+def _last_check_text(pings) -> str:
+    lc = getattr(pings, "last_check", 0) or 0 if pings is not None else 0
+    if not lc:
+        return "checking…"
+    try:
+        return "Last check {}".format(datetime.fromtimestamp(lc).strftime("%H:%M:%S"))
+    except Exception:
+        return "checking…"
+
+
 def draw_top_tile(image: Image.Image, draw: ImageDraw.ImageDraw,
                   x: int, y: int, w: int, h: int,
                   snapshot: SensorSnapshot,
@@ -1053,6 +1257,9 @@ def draw_top_tile(image: Image.Image, draw: ImageDraw.ImageDraw,
     if top_tile_mode == "air_quality":
         draw_air_quality_tile(image, draw, x, y, w, h, snapshot,
                               greeting_name, air_quality_images)
+        return
+    if top_tile_mode == "pings":
+        draw_pings_tile(image, draw, x, y, w, h, snapshot, greeting_name)
         return
     # Default: weather (also the safe fallback for unknown modes).
     draw_greeting_tile(image, draw, x, y, w, h, snapshot,
