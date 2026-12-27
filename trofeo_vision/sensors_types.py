@@ -220,6 +220,40 @@ class PingsStats:
 
 
 @dataclass(frozen=True)
+class GoUsageMeter:
+    """One OpenCode Go allowance window (5-hour, weekly or monthly).
+
+    ``percent`` is the share of the allowance used (0–100). ``resets_at``
+    is the reset moment as an epoch-seconds timestamp (``0.0`` when the
+    API didn't give a parsable date). ``status`` is the raw API status
+    (``"ok"`` or ``"rate-limited"``); ``limited`` is the convenience flag.
+    """
+
+    percent: float = 0.0
+    resets_at: float = 0.0
+    status: str = "ok"
+    limited: bool = False
+
+
+@dataclass(frozen=True)
+class GoUsageStats:
+    """OpenCode Go usage limits snapshot — mirrors ``PingsStats`` shape.
+
+    ``rolling`` is the 5-hour window, ``weekly`` the weekly allowance and
+    ``monthly`` the monthly allowance. ``available`` is True once a fetch
+    has succeeded; ``error`` carries the reason the tile is empty when
+    disabled, unconfigured or the API failed.
+    """
+
+    available: bool = False
+    rolling: GoUsageMeter = field(default_factory=GoUsageMeter)
+    weekly: GoUsageMeter = field(default_factory=GoUsageMeter)
+    monthly: GoUsageMeter = field(default_factory=GoUsageMeter)
+    error: str = ""
+    last_fetch: float = 0.0
+
+
+@dataclass(frozen=True)
 class SensorSnapshot:
     """All live data needed to render one frame."""
 
@@ -231,3 +265,4 @@ class SensorSnapshot:
     weather: WeatherStats = field(default_factory=WeatherStats)
     air_quality: AirQualityStats = field(default_factory=AirQualityStats)
     pings: PingsStats = field(default_factory=PingsStats)
+    opencode_go: GoUsageStats = field(default_factory=GoUsageStats)

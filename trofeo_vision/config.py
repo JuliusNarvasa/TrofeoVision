@@ -103,6 +103,20 @@ class PingsConfig:
 
 
 @dataclass(frozen=True)
+class OpenCodeGoConfig:
+    """OpenCode Go usage-limits settings for the ``opencode_go`` top tile.
+
+    ``api_key`` comes from OpenCode Console → API keys
+    (https://opencode.ai/console/ → Keys). It is the same key the OpenCode
+    CLI/desktop uses for the ``opencode-go`` provider.
+    """
+
+    enabled: bool = False
+    api_key: str = ""
+    refresh_seconds: int = 60
+
+
+@dataclass(frozen=True)
 class TopTileConfig:
     """Which payload the top tile shows.
 
@@ -110,10 +124,11 @@ class TopTileConfig:
         "weather"     — greeting + weather (the original layout).
         "air_quality" — greeting + air quality (AQI + PM2.5/PM10).
         "pings"       — greeting + up/down state of the ping/curl targets.
+        "opencode_go" — OpenCode Go 5-hour / weekly / monthly usage limits.
 
     Tray menu flips this and persists to config.toml.
     """
-    mode: str = "weather"  # weather | air_quality | pings
+    mode: str = "weather"  # weather | air_quality | pings | opencode_go
 
 
 @dataclass(frozen=True)
@@ -158,6 +173,7 @@ class Config:
     weather: WeatherConfig = field(default_factory=WeatherConfig)
     air_quality: AirQualityConfig = field(default_factory=AirQualityConfig)
     pings: PingsConfig = field(default_factory=PingsConfig)
+    opencode_go: OpenCodeGoConfig = field(default_factory=OpenCodeGoConfig)
     top_tile: TopTileConfig = field(default_factory=TopTileConfig)
     greeting: GreetingConfig = field(default_factory=GreetingConfig)
     display: DisplayConfig = field(default_factory=DisplayConfig)
@@ -185,13 +201,14 @@ class Config:
             raw_aq["country"] = weather.country
         air_quality = AirQualityConfig(**raw_aq)
         pings = PingsConfig(**data.get("pings", {}))
+        opencode_go = OpenCodeGoConfig(**data.get("opencode_go", {}))
         top_tile = TopTileConfig(**data.get("top_tile", {}))
         greeting = GreetingConfig(**data.get("greeting", {}))
         display = DisplayConfig(**data.get("display", {}))
         theme = ThemeConfig(**data.get("theme", {}))
         return cls(usb=usb, weather=weather, air_quality=air_quality,
-                   pings=pings, top_tile=top_tile, greeting=greeting,
-                   display=display, theme=theme)
+                   pings=pings, opencode_go=opencode_go, top_tile=top_tile,
+                   greeting=greeting, display=display, theme=theme)
 
     def save(self, path: Path | None = None) -> Path:
         """Write the current config back to disk.
@@ -328,11 +345,22 @@ class Config:
                 commented=True,
             )
 
+        # ── opencode_go ──────────────────────────────────────────────
+        og = self.opencode_go
+        section("opencode_go", [
+            f"enabled = {str(og.enabled).lower()}",
+            "# OpenCode Go API key (OpenCode Console → API keys).",
+            "# Used to read the 5-hour / weekly / monthly usage limits.",
+            f'api_key = "{og.api_key}"',
+            f"refresh_seconds = {og.refresh_seconds}",
+        ])
+
         # ── top_tile ─────────────────────────────────────────────────
         section("top_tile", [
             '# "weather" → greeting + weather (the original layout).',
             '# "air_quality" → greeting + AQI + PM2.5/PM10.',
             '# "pings" → greeting + up/down state of [[pings.targets]].',
+            '# "opencode_go" → OpenCode Go usage limits (5-hour, weekly, monthly).',
             '# The tray menu flips this; the choice is persisted here.',
             f'mode = "{self.top_tile.mode}"',
         ], header="Top tile selection (flipped from the tray menu).")

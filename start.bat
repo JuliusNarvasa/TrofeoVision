@@ -36,7 +36,14 @@ echo.
 REM Launch detached. ``start ""`` with no /B closes this console window
 REM once pythonw.exe takes over. pythonw.exe itself opens no console,
 REM so the dashboard runs purely in the background.
-start "" "C:\Program Files\Python314\pythonw.exe" "%~dp0scripts\run_tray.py" --rate 4
+REM
+REM We launch the SUPERVISOR, not the dashboard directly. The supervisor
+REM runs the dashboard as a child process and relaunches it when it dies.
+REM That matters because a GPU driver reset (dwm.exe crash) kills the
+REM dashboard through a native access violation inside coreclr.dll —
+REM unrecoverable from inside the process, so recovery has to live
+REM outside it. See trofeo_vision\supervisor.py.
+start "" "C:\Program Files\Python314\pythonw.exe" "%~dp0scripts\run_supervisor.py" --rate 4
 
 popd
 endlocal

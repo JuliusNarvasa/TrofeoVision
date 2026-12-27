@@ -135,6 +135,31 @@ may wrap midnight (defaults do — dark 18:00–06:00). A non-wrapping window
 before drawing, so every frame is consistently themed. CLI override for
 visual testing: `python scripts/render_offline.py --theme {auto,light,dark}`.
 
+**Settings dialog (added 2026-11-28, redesigned 2026-12-09):** built from
+the Win11 primitives in ``winui.py`` so it reads as a Windows 11 window
+instead of a Tk one: borderless window with a custom-drawn title bar
+(icon + title + Win11 caption buttons with hover states, drag-to-move,
+double-click/edge/corner resize, minimise, Esc to close), a nav rail
+(Weather / Air Quality / Pings / OpenCode Go / Theme) with the selected
+pill + accent bar, rounded settings cards with title+description rows, Win11 toggle
+switches and option cards, and the system light/dark palette (detected
+via ``AppsUseLightTheme``; dark values pixel-sampled from the real
+Settings app on this machine). Pages scroll when they outgrow the
+window. All functionality is unchanged: the theme mode is a radio group
+— **Cycle / Light / Dark** (Cycle stored as ``"auto"``), the dark-window
+hours grey out unless Cycle is selected, Save persists to config.toml
+and the next frame picks it up (no restart). Hour validation uses
+``_read_hour()`` (unlike ``_read_int`` it accepts 0 — midnight).
+
+**Tk gotchas hit while building it (keep in mind for future widgets):**
+a widget's master is fixed at creation — ``pack(in_=…)`` only picks the
+layout container, so row controls must be *born* inside their column
+(``RowStack.row`` takes a ``parent -> widget`` factory for that reason);
+a side-packed frame placed while still empty never grows, so the
+control column is packed only after its contents exist; and a
+``tk.Canvas`` given ``width`` but no ``height`` requests 265 px of
+height.
+
 The greeting-tile photo background (`assets/weather/<state>_<bucket>.png`)
 is theme-agnostic — the dark gradient overlay that ensures text
 readability stays the same in both themes.
@@ -189,23 +214,72 @@ intentional, not broken.
 
 ---
 
-## TOP TILE — weather OR air quality
+## TOP TILE — weather / air quality / pings / OpenCode Go
 
-The greeting tile at the top of the dashboard can show one of two
-payloads, switched live from the tray menu (radio items under
-"Force Refresh" in the right-click menu). Persisted to `[top_tile].mode`
-in `config.toml` so the choice survives restart.
+The greeting tile at the top of the dashboard can show one of four
+payloads, switched live from the tray menu (radio items in the right-click
+menu). Persisted to `[top_tile].mode` in `config.toml` so the choice
+survives restart.
 
 | `mode` value | Tile shows |
 |---|---|
 | `weather` | Original layout — greeting + temp + condition + today's hi/lo + feels-like |
 | `air_quality` | Greeting + raw US AQI number (0–500) + category + PM2.5 μg/m³ + PM10 μg/m³ |
 | `pings` | 2×3 grid of ping/curl targets with green/red status + latency |
+| `opencode_go` | OpenCode Go usage limits — 5-hour window / Weekly / Monthly bars, `% used` pills and reset countdowns |
 
-Layout is identical across modes (same x/y/font/overlay) so flipping is
-a payload swap, not a layout rebuild. Background comes from
+Layout is identical across weather/air-quality modes (same x/y/font/overlay)
+so flipping is a payload swap, not a layout rebuild. Background comes from
 `assets/air_quality/<aqi_state>_<bucket>.png` with category-color
-gradient fallback.
+gradient fallback. Pings and OpenCode Go use a themed card (no photo
+background) with an accent border that signals overall state.
+
+### OpenCode Go usage tile (added 2026-12-28)
+
+Shows the same three limits as the OpenCode Console "Usage limits" panel.
+Data source (the same endpoint the OpenCode client itself calls):
+
+```
+GET https://opencode.ai/zen/go/v1/usage
+Authorization: Bearer <OpenCode Go API key from Console → API keys>
+→ {"usage": {
+     "rolling": {"status": "ok", "percent": 0, "resetsAt": "2026-12-27T22:33:46.000Z"},
+     "weekly":  {...}, "monthly": {...}
+   }}
+```
+
+`rolling` is the 5-hour window; `status` is `"ok"` or `"rate-limited"`.
+`OpenCodeGoClient` (`trofeo_vision/opencode_go.py`) is a synchronous
+cached client mirroring `AirQualityClient` — `get()` never raises, caches
+for `refresh_seconds` (default 60), keeps the last-good values on errors
+and uses a 60 s failure backoff. It is fetched from the same frame-loop
+guards in `tray.py` / `main.py` / `render_offline.py` as the other tile
+payloads (`SensorSnapshot.opencode_go: GoUsageStats`).
+
+Renderer (`draw_opencode_go_tile` in `renderer.py`, 414×268 card):
+title `OPENCODE GO` + right caption `Usage limits`, divider, three rows
+(`5-hour window`, `Weekly`, `Monthly`) with label, `N% used` pill,
+right-aligned `Resets in 4h 59m` / `6h 16m` / `30d 23h`, full-width
+progress bar, and an `Updated HH:MM:SS` footer. Accent/bar colors are
+theme-fixed signal colors: green normal, amber at ≥ 80 %, red at 100 % /
+`rate-limited`, grey when unavailable. Disabled/missing-key/error states
+show a message instead of the rows ("Enable it in Settings → OpenCode
+Go.", "Add your key in Settings → OpenCode Go.", or the error text).
+
+Config (`config.toml`, gitignored — the key lives here only):
+```toml
+[opencode_go]
+enabled = true
+api_key = "oc_sk_..."   # OpenCode Console → API keys
+refresh_seconds = 60
+```
+There is also an **OpenCode Go** page in the Settings dialog (enable
+toggle, API key field with show/hide, refresh, Test connection) and a
+tray radio item `OpenCode Go`. A running app reads `[opencode_go]` at
+startup / on Settings Save / on Restart, so edit `config.toml` then
+restart the tray app (or fill it via Settings) before picking the mode.
+Visual test: `python scripts/render_opencode_go_test.py` → files in
+`output/opencode_go_tile_*.png`. Unit tests: `tests/test_opencode_go.py`.
 
 **Air quality data source:** [Open-Meteo Air Quality API](https://open-meteo.com/en/docs/air-quality-api)
 — backed by the Copernicus Atmosphere Monitoring Service (CAMS) model,
@@ -244,16 +318,18 @@ refresh_seconds = 1800
 mode = "weather"
 ```
 
-**Tray menu** (`right-click → after Force Refresh`):
+**Tray menu** (right-click):
 ```
 ─────────
 ● Weather
 ○ Air Quality
+○ Pings
+○ OpenCode Go
 ─────────
 ```
-The filled radio bullet shows the active payload. Picking either
-item flips the mode, persists to `config.toml`, and the next frame
-picks up the new payload — no restart needed.
+The filled radio bullet shows the active payload. Picking an item flips
+the mode, persists to `config.toml`, and the next frame picks up the new
+payload — no restart needed.
 
 **US AQI breakpoints** (used for the bucket label + gradient):
 
@@ -371,6 +447,127 @@ of the reader:
 
 ---
 
+## CRASH RECOVERY — SUPERVISOR (added 2026-11-16)
+
+### Why the dashboard used to die with `dwm.exe`
+
+When the AMD display driver resets (the TDR crashes documented in the
+root `AGENTS.md`), `dwm.exe` dies and Windows restarts it. **Every
+process with the .NET runtime loaded dies with it** — an access
+violation inside `coreclr.dll` (exception `0xc0000005`) kills the
+process instantly.
+
+The dashboard is a casualty because LibreHardwareMonitor is a .NET
+library and `sensors.py` loads it **in-process** via pythonnet. Proof
+from this machine's Application log (EventID 1000):
+
+| Time | Process | Faulting module | Exception |
+|---|---|---|---|
+| 2026-11-16 17:39:22 | `dwm.exe` | amdxx64.dll | c0000005 |
+| 2026-11-16 17:39:24 | **`pythonw.exe` (this app)** | **coreclr.dll** | **c0000005** |
+| 2026-11-14 16:46:19 | `dwm.exe` | — | — |
+| 2026-11-14 16:46:19 | **`pythonw.exe` (this app)** | **coreclr.dll** | **c0000005** |
+| 2026-10-21 02:30:59 | `dwm.exe` | — | — |
+| 2026-10-21 02:31:01 | **`pythonw.exe` (this app)** | **coreclr.dll** | **c0000005** |
+
+The same reset also killed `FanControl.EXE` and `LosslessScaling.exe`
+on 11/16 — all three are .NET apps.
+
+**A native access violation cannot be caught from Python.** No
+`try/except`, no `sys.excepthook`, no signal handler. Recovery has to
+happen **outside** the process.
+
+### Architecture
+
+```
+start.bat  →  pythonw scripts/run_supervisor.py   (supervisor, stdlib only)
+                    └─ spawns → pythonw scripts/run_tray.py   (dashboard child)
+```
+
+- **Supervisor** (`trofeo_vision/supervisor.py`): stdlib only, and it
+  must stay that way — it never imports pythonnet/LHM, so `coreclr.dll`
+  is not even loaded in it and it cannot die from the fault it exists
+  to recover from. It imports `power.py` (ctypes only) for
+  suspend-awareness.
+- **Dashboard child** (`scripts/run_tray.py`): unchanged behaviour, but
+  now supervised and with fatal-error hooks.
+
+### What the supervisor does
+
+| Situation | Action |
+|---|---|
+| Child exits with code **0** | Intentional stop (tray "Quit", or tray "Restart" which relaunches via the scheduled task) → the supervisor exits too |
+| Child dies abnormally | Read the Application event log (EventID 1000) for that PID → name the faulting module + exception code → look for a `dwm.exe` crash within ±90 s → log the verdict → relaunch after 5 s |
+| Crash-loop | Circuit breaker: max **5 recoveries/hour**; a child that lived **10 min** is "healthy" and resets the counter |
+| Render thread **hung** (process alive, LCD blank) | Heartbeat file `logs/heartbeat.txt` goes stale (>120 s) → terminate the child → relaunch it |
+| App in the `error` state on purpose (e.g. "USB unreachable") | **Left alone** — the tray shows the reason; the user decides |
+
+### Crash-reason capture (the "why did it die?" answer)
+
+On an abnormal exit the supervisor queries the Windows Application log
+with `wevtutil` (no pywin32 dependency) and correlates:
+
+- the child's own `Application Error` record → faulting module,
+  exception code, WER report id;
+- a nearby `dwm.exe` record → confirms it was a **GPU driver reset**
+  rather than something else.
+
+Example verdict written to `logs/supervisor.log`:
+
+```
+pythonw.exe crashed: access violation (0xc0000005) in coreclr.dll;
+(the .NET runtime hosting LibreHardwareMonitor — this is the
+GPU-driver-reset casualty signature); crash event +0 s relative to death;
+correlates with a dwm.exe crash +1 s earlier — GPU display driver reset
+(the known AMD TDR fault on this machine; every .NET process in the box
+dies with it)
+```
+
+Other verdicts: `no Application-log crash entry … terminated from
+outside (taskkill, scheduled task, session logoff)`; `child exited with
+code 1 — a Python-level unhandled exception` (distinguished from a
+forced kill by looking for the fatal-error marker in
+`logs/trofeo_vision.log`).
+
+### Logs and files
+
+| File | Contents |
+|---|---|
+| `logs/trofeo_vision.log` | the dashboard's own log (rotating 1 MB × 3) |
+| `logs/supervisor.log` | the watchdog's log (rotating 1 MB × 3) — **separate file on purpose**: two processes rotating one file races |
+| `logs/last_crash.txt` | one-line summary of the last failure |
+| `logs/heartbeat.txt` | `state=<state>` + mtime = liveness, used for hang detection |
+
+### In-process hardening (inside the dashboard)
+
+- `scripts/run_tray.py` installs `sys.excepthook` and
+  `threading.excepthook` → fatal errors are written to
+  `trofeo_vision.log` instead of vanishing (pythonw has no stderr).
+- `tray.py` splits the render loop into `_render_loop` (retry
+  supervisor) + `_render_once` (the actual work). If an exception
+  escapes, the loop is **rebuilt in-process** — fresh `SensorReader`,
+  `Driver`, renderer — up to **3 attempts**, 3 s apart. Rebuilding
+  matters: the usual cause is wedged native state that a fresh reader
+  can clear. After 3 failures the tray shows the error.
+
+### Operating notes
+
+- **Start:** `start.bat` (the scheduled task already points at it — no
+  re-registration needed). Debug: `python scripts/run_supervisor.py
+  --verbose` (console + file log).
+- **Restart from the tray** still works: the tray spawns the scheduled
+  task → `start.bat` → a fresh supervisor + child; the old child exits
+  with code 0 → the old supervisor exits.
+- The supervisor is the process the scheduled task starts; if the
+  supervisor itself dies (rare — it has no .NET), only a manual
+  relaunch brings it back.
+- **Tests:** `python -m unittest discover -s tests` (49 tests: event-log
+  parsing, crash-reason correlation, exit-code mapping, circuit
+  breaker, heartbeat rules, render-loop retry, preview controller,
+  OpenCode Go usage parsing/tile rendering).
+
+---
+
 ## TROFEO'S OWN THEME FORMAT (for reference)
 
 `C:\TRCCCAP\Data\USBLCD\Theme4621920\` holds the user's existing custom themes:
@@ -411,8 +608,13 @@ The custom themes are: Both, Bubu, Megumin, Theme1-5, WithTime.
 # Offline render — safe, no USB
 python scripts/render_offline.py --no-lhm --save-jpeg --out ./output
 
-# Live push (requires TRCC closed)
+# Live push (requires TRCC closed) — raw, unsupervised
 python -m trofeo_vision.main --rate 4
+
+# Supervised (what start.bat does) — the dashboard is a child process
+# of the watchdog; this is the production path.
+python scripts/run_supervisor.py --rate 4
+python scripts/run_supervisor.py --verbose   # same, with a console
 
 # Tray mode (recommended) — kills TRCC, launches in background, no console.
 # Right-click the TrofeoVision icon in the system tray for Restart/Quit.
@@ -420,6 +622,9 @@ python -m trofeo_vision.main --rate 4
 
 # Continuous dry-run (loops at 1fps, saves frames)
 python scripts/render_offline.py --loop --rate 1 --no-lhm
+
+# Tests
+python -m unittest discover -s tests
 ```
 
 ---
@@ -430,7 +635,11 @@ python scripts/render_offline.py --loop --rate 1 --no-lhm
 system-tray icon — no console window appears.
 
 **Launcher chain:** `start.bat` → `start "" pythonw.exe` →
-`scripts/run_tray.py` → `trofeo_vision.tray.TrayApp`.
+`scripts/run_supervisor.py` → (child) `scripts/run_tray.py` →
+`trofeo_vision.tray.TrayApp`.
+
+The supervisor in the middle is what survives GPU driver resets — see
+**CRASH RECOVERY — SUPERVISOR** below.
 
 **`TrayApp` (`trofeo_vision/tray.py`):**
 - Main thread: pystray's Windows message loop (blocks in `icon.run()`).
@@ -449,6 +658,8 @@ system-tray icon — no console window appears.
   per the "must push continuously" rule) but recovers automatically —
   no manual relaunch needed after sleep, hibernate, or TRCC racing us
   for the device at boot.
+- Self-healing: the render loop is rebuilt in-process (3 attempts) if
+  an exception escapes it — see CRASH RECOVERY below.
 
 **Tray menu:**
 - `Status: <state>` — read-only label; shows `reconnecting — waiting
@@ -457,6 +668,8 @@ system-tray icon — no console window appears.
 - `Restart` — kills this process and relaunches the dashboard as
   admin (see RESTART below). No Pause/Resume — the dashboard exists
   to push frames continuously; display blanks whenever it stops.
+- `Preview` — toggles the live preview window (see PREVIEW WINDOW
+  below); the bullet shows while it is open.
 - `Open log folder` — opens `<repo>/logs/` in Explorer.
 - `Quit` — stops the render thread, closes USB, exits.
 
@@ -479,7 +692,9 @@ system-tray icon — no console window appears.
    Status label so the user can try again.
 
 **Logging:** `<repo>/logs/trofeo_vision.log` (rotating, 1 MB × 3
-backups). No console output because `pythonw.exe` has no stdout.
+backups). No console output because `pythonw.exe` has no stdout. The
+supervisor keeps its own log at `<repo>/logs/supervisor.log` (separate
+file — two processes rotating one file races).
 
 **Icon:** Generated at startup with PIL — a 64×64 dark rounded square
 with the USE/TEMP/PWR chart-series dots + a small activity wave.
@@ -539,6 +754,36 @@ either — only a scheduled task with `RunLevel=HighestAvailable` (or a
 UAC-prompting shortcut marked "run as admin") gets a clean elevated
 start. The 30 s logon delay dodges the UAC prompt race at first login.
 
+## PREVIEW WINDOW (added 2026-12-09)
+
+A live mirror of what is being pushed to the USB display, opened from
+the tray menu (`Preview`) and built from the same Win11 primitives as
+the settings dialog (``winui.py``): borderless window, custom title
+bar, zoom toolbar (− / % / + / Fit over a zoom ladder), scrollable
+image area and a two-line status footer.
+
+- **What it shows:** the portrait 462×1920 buffer — the exact frame
+  content the device displays after its firmware rotation. The render
+  thread hands every rendered frame to ``PreviewController.publish()``
+  (``tray.py``, right after ``renderer.render()`` and before the USB
+  push, so the mirror updates even while USB is retrying).
+- **Threading:** same contract as the settings dialog. The controller
+  is a lock-protected slot (image reference + sequence number + state +
+  stats + fps) written by the render/tray threads and polled every
+  100 ms by the window's own thread; no Tk call ever crosses threads.
+  The renderer builds a fresh image each frame, so handing the
+  reference over is copy-free.
+- **Stats line:** after each successful push the tray publishes
+  ``FrameStats``; the footer shows frame number, JPEG size and push
+  duration, plus state (coloured dot: green running, amber
+  reconnecting, red error) and the target fps.
+- **Lifecycle:** one window at a time; closing it (X / Esc) or Quit
+  tears the thread down. ``PreviewController.close()`` is safe to call
+  when already closed.
+- **Tests:** ``tests/test_preview.py`` covers the controller handoff
+  (seq bumps, state/stats round-trip, open/close with a stub window,
+  concurrent publishers) and the pure zoom helpers.
+
 ## KNOWN GOTCHAS
 
 1. **TRCC holds USB** — must be fully closed before our driver can claim the interface
@@ -548,3 +793,7 @@ start. The 30 s logon delay dodges the UAC prompt race at first login.
 5. **Display blanks when frames stop** — must push continuously, not just one frame
 6. **psutil.cpu_percent per-CPU values** — we report overall %, not per-core
 7. **Weather/AQ outage resilience (Oct 2026)** — `WeatherClient`/`AirQualityClient` use 5 s timeout + 60 s failure backoff (negative cache) + never-raise `get()` (placeholder tile on failure); `main.py`/`tray.py`/`render_offline.py` wrap refetch so API bugs can't stall/kill the frame loop — only `DriverError` triggers USB reconnect
+8. **CPU-load resilience (Oct 2026)** — Process + render/sensor threads are boosted to above-normal priority (`trofeo_vision/priority.py`); USB timeout raised from 5s to 30s; transient USB push failures are retried 3× in place before escalating to a full close/reopen, so a pinned CPU no longer blanks the LCD.
+9. **GPU driver resets kill the app (Nov 2026)** — a dwm.exe crash means a driver reset, and every .NET process in the box dies with it (the dashboard dies inside `coreclr.dll`). Uncatchable from Python → the out-of-process supervisor revives it and records the reason. See **CRASH RECOVERY — SUPERVISOR**.
+10. **The supervisor must stay .NET-free** — `supervisor.py` may only use the stdlib (and `power.py`, which is ctypes-only). Importing `sensors.py`/pythonnet into the supervisor would put `coreclr.dll` back in the process that is supposed to survive the crash.
+11. **Don't let the supervisor kill an app that stopped on purpose** — when the USB watchdog gives up, the app sits in the `error` state with the reason in the tray. The heartbeat file carries `state=error` and the supervisor leaves it alone.

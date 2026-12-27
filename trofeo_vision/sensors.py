@@ -304,6 +304,13 @@ class SensorReader:
                  self._lhm_gpu_hw.Name if self._lhm_gpu_hw else "(no GPU)")
 
     def _run(self):
+        # Keep sampling even when the CPU is pinned, so the dashboard
+        # doesn't go stale. Best-effort; no-op off Windows.
+        try:
+            from .priority import boost_thread
+            boost_thread()
+        except Exception:  # noqa: BLE001
+            pass
         # First Update() — populates the sensor tree.
         if self._lhm_computer is not None:
             for hw in self._lhm_computer.Hardware:
@@ -368,6 +375,10 @@ class SensorReader:
         # Pull CPU temp, power, clock, voltage from LHM sensors.
         # AMD Ryzen: "Core (Tctl/Tdie)" Temperature, "Package" Power,
         #            "Cores (Average)" Clock, "Core (SVI2 TFN)" Voltage
+        # Track whether we've already captured the preferred (core/package)
+        # temperature so a later, less-specific sensor (e.g. a per-CCD Tdie
+        # reading) can't overwrite it. We want the core/package temp, not CCD.
+        _cpu_temp_is_core = False
         for s in self._lhm_cpu_hw.Sensors:
             v = s.Value
             if v is None:
@@ -376,10 +387,17 @@ class SensorReader:
             stype = str(s.SensorType).lower()
             val = float(v)
             # NB: stype is lowercased — match against lowercase keywords.
-            if "temperature" in stype and ("Tctl" in name or "Tdie" in name
-                                           or "Package" in name or "CPU" in name):
+            if "temperature" in stype and "ccd" not in name.lower() and (
+                    "Tctl" in name or "Tdie" in name
+                    or "Package" in name or "CPU" in name):
                 if val > 0:
-                    cpu = CpuStats(**{**cpu.__dict__, "temp_c": val})
+                    is_core = ("core" in name.lower()
+                               or "tctl" in name.lower()
+                               or "tdie" in name.lower())
+                    # A core/package reading always wins over a generic one.
+                    if is_core or not _cpu_temp_is_core:
+                        cpu = CpuStats(**{**cpu.__dict__, "temp_c": val})
+                        _cpu_temp_is_core = _cpu_temp_is_core or is_core
             elif "power" in stype and ("Package" in name or "CPU" in name):
                 if val > 0:
                     cpu = CpuStats(**{**cpu.__dict__, "power_w": val})

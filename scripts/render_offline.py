@@ -7,6 +7,7 @@ Usage:
     python scripts/render_offline.py --theme dark       # force dark theme (testing)
     python scripts/render_offline.py --theme light      # force light theme (testing)
     python scripts/render_offline.py --top-tile air_quality   # flip to AQI tile
+    python scripts/render_offline.py --top-tile opencode_go   # flip to usage limits
     python scripts/render_offline.py --top-tile weather       # (default)
 """
 
@@ -36,6 +37,8 @@ from trofeo_vision.air_quality import (  # noqa: E402
 )
 from trofeo_vision.pings import PingsClient  # noqa: E402
 from trofeo_vision.sensors_types import PingsStats  # noqa: E402
+from trofeo_vision.opencode_go import OpenCodeGoClient  # noqa: E402
+from trofeo_vision.sensors_types import GoUsageStats  # noqa: E402
 
 
 def main() -> int:
@@ -47,7 +50,8 @@ def main() -> int:
     p.add_argument("--out", type=Path, default=ROOT / "output")
     p.add_argument("--theme", choices=("auto", "light", "dark"),
                    help="Override theme mode from config (default: use config).")
-    p.add_argument("--top-tile", choices=("weather", "air_quality", "pings"),
+    p.add_argument("--top-tile",
+                   choices=("weather", "air_quality", "pings", "opencode_go"),
                    help="Override top-tile mode from config (default: use config).")
     args = p.parse_args()
 
@@ -64,6 +68,7 @@ def main() -> int:
         top_tile_mode = args.top_tile
     cfg = Config(
         usb=cfg.usb, weather=cfg.weather, air_quality=cfg.air_quality,
+        pings=cfg.pings, opencode_go=cfg.opencode_go,
         greeting=cfg.greeting, display=cfg.display, theme=theme,
         top_tile=TopTileConfig(mode=top_tile_mode),
     )
@@ -71,6 +76,7 @@ def main() -> int:
     weather = WeatherClient(cfg.weather)
     air_quality = AirQualityClient(cfg.air_quality)
     pings = PingsClient(cfg.pings)
+    opencode_go = OpenCodeGoClient(cfg.opencode_go)
     weather_assets = (Path(cfg.weather.assets_dir) if cfg.weather.assets_dir
                       else WeatherImages.default_assets_dir())
     aq_assets = (Path(cfg.air_quality.assets_dir) if cfg.air_quality.assets_dir
@@ -103,6 +109,7 @@ def main() -> int:
                     weather=fresh_weather,
                     air_quality=snap.air_quality,
                     pings=snap.pings,
+                    opencode_go=snap.opencode_go,
                 )
             if not snap.air_quality.available:
                 try:
@@ -117,6 +124,7 @@ def main() -> int:
                     weather=snap.weather,
                     air_quality=fresh_aq,
                     pings=snap.pings,
+                    opencode_go=snap.opencode_go,
                 )
             if not snap.pings.available:
                 try:
@@ -131,6 +139,22 @@ def main() -> int:
                     weather=snap.weather,
                     air_quality=snap.air_quality,
                     pings=fresh_pings,
+                    opencode_go=snap.opencode_go,
+                )
+            if not snap.opencode_go.available:
+                try:
+                    fresh_go = opencode_go.get()
+                except Exception as e:  # noqa: BLE001
+                    print(f"opencode go usage get() raised ({e}) — keeping previous value")
+                    fresh_go = snap.opencode_go
+                snap = SensorSnapshot(
+                    timestamp=snap.timestamp,
+                    cpu=snap.cpu, gpu=snap.gpu, mem=snap.mem,
+                    net=snap.net,
+                    weather=snap.weather,
+                    air_quality=snap.air_quality,
+                    pings=snap.pings,
+                    opencode_go=fresh_go,
                 )
             history.push(snap)
             renderer.render(snap, history=history,

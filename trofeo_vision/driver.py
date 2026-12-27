@@ -72,7 +72,7 @@ class Driver:
     EP_IN = 0x81
 
     def __init__(self, vendor_id: int = TROFEO_VID, product_id: int = TROFEO_PID,
-                 jpeg_quality: int = 85, timeout_ms: int = 5000):
+                 jpeg_quality: int = 85, timeout_ms: int = 30000):
         self.vendor_id = vendor_id
         self.product_id = product_id
         self.jpeg_quality = jpeg_quality

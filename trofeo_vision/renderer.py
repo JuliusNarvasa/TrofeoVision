@@ -36,6 +36,7 @@ from .air_quality import (
     aqi_to_state,
     aqi_category_label,
 )
+from .opencode_go import format_resets_in
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1234,6 +1235,164 @@ def _last_check_text(pings) -> str:
         return "checking…"
 
 
+# Accent / meter colours for the OpenCode Go usage tile (theme-fixed signal
+# colours, same idea as the ping dots above).
+_GO_OK = (72, 200, 125)
+_GO_WARN = (240, 175, 70)
+_GO_CRIT = (230, 90, 90)
+_GO_PENDING = (160, 160, 165)
+_GO_WARN_PCT = 80.0
+
+
+def draw_opencode_go_tile(image: Image.Image, draw: ImageDraw.ImageDraw,
+                          x: int, y: int, w: int, h: int,
+                          snapshot: SensorSnapshot,
+                          greeting_name: str) -> None:
+    """Top tile showing OpenCode Go 5-hour / weekly / monthly usage limits.
+
+    Card layout (same 414×268 slot as the pings tile)::
+
+        y+ 40   OPENCODE GO                     Usage limits
+        y+ 52   ── divider ──────────────────────────────
+        y+ 66   5-hour window  [0% used]     Resets in 4h 59m
+                ██████░░░░░░░░░░░░░░░░░░░░░░░░░
+        y+130   Weekly         [0% used]     Resets in 6h 26m
+                ██████░░░░░░░░░░░░░░░░░░░░░░░░░
+        y+194   Monthly        [0% used]     Resets in 30d 23h
+                ██████░░░░░░░░░░░░░░░░░░░░░░░░░
+        y+h-16  Updated 12:34:56
+
+    The card border and bars use a fixed signal palette (green normal,
+    amber ≥ 80 %, red at the limit / ``rate-limited``) while text uses the
+    active theme's card colours so it reads in light and dark mode.
+
+    Disabled / unconfigured / failed fetches show a plain message state
+    instead of the three rows, mirroring the pings tile's empty state.
+    """
+    radius = 14
+    go = getattr(snapshot, "opencode_go", None)
+    available = bool(getattr(go, "available", False))
+    meters = [
+        ("5-hour window", getattr(go, "rolling", None)),
+        ("Weekly", getattr(go, "weekly", None)),
+        ("Monthly", getattr(go, "monthly", None)),
+    ] if go is not None else []
+
+    if not available:
+        accent = _GO_PENDING
+    else:
+        pcts = [float(getattr(m, "percent", 0.0) or 0.0) for _, m in meters]
+        if any(bool(getattr(m, "limited", False)) or p >= 100.0 for (_, m), p in zip(meters, pcts)):
+            accent = _GO_CRIT
+        elif any(p >= _GO_WARN_PCT for p in pcts):
+            accent = _GO_WARN
+        else:
+            accent = _GO_OK
+
+    draw.rounded_rectangle((x, y, x + w, y + h), radius=radius,
+                           fill=C.CARD, outline=C.CARD_EDGE, width=1)
+    draw.rounded_rectangle((x + 2, y + 2, x + w - 2, y + h - 2),
+                           radius=radius - 2, outline=accent, width=2)
+
+    title_font = _font(SEGOE, T.GREETING)      # 30 — "OPENCODE GO"
+    row_font = _font(SEGOE, T.GREET_LOC)       # 18 — meter labels
+    pill_font = _font(SEGOE, 13)               # pill text "0% used"
+    small_font = _font(SEGOE, T.FOOTER)        # 14 — resets / footer
+    pad_x = 20
+    base_x = x + pad_x
+    base_right = x + w - pad_x
+
+    _text(draw, (base_x, y + 40), "OPENCODE GO",
+          font=title_font, fill=C.TITLE, anchor="ls")
+    _text(draw, (base_right, y + 40), "Usage limits",
+          font=small_font, fill=C.VALUE_DIM, anchor="rs")
+    divider_y = y + 52
+    draw.line((base_x, divider_y, base_right, divider_y),
+              fill=C.DIVIDER, width=1)
+
+    if not available:
+        err = str(getattr(go, "error", "") if go is not None else "") or ""
+        low = err.lower()
+        if "disabled" in low:
+            line1, line2 = "Usage limits disabled", \
+                "Enable it in Settings → OpenCode Go."
+        elif "api_key" in low:
+            line1, line2 = "API key not set", \
+                "Add your key in Settings → OpenCode Go."
+        else:
+            line1, line2 = "Usage unavailable", err or "Waiting for first update"
+        _text(draw, (base_x, y + 88), line1,
+              font=row_font, fill=C.LABEL, anchor="ls")
+        _text(draw, (base_x, y + 116),
+              _ping_fit(draw, line2, small_font, w - pad_x * 2),
+              font=small_font, fill=C.VALUE_DIM, anchor="ls")
+        return
+
+    now = float(getattr(snapshot, "timestamp", 0.0) or time.time())
+    bar_w = w - pad_x * 2
+    row_h = 64
+    grid_top = y + 66
+    for idx, (label, meter) in enumerate(meters):
+        ry = grid_top + idx * row_h
+        label_base = ry + 18
+        _text(draw, (base_x, label_base), label,
+              font=row_font, fill=C.TITLE, anchor="ls")
+        label_w = _text_wh(draw, label, row_font)[0]
+
+        pct = float(getattr(meter, "percent", 0.0) or 0.0)
+        pct = max(0.0, min(100.0, pct))
+        limited = bool(getattr(meter, "limited", False))
+        pill_text = f"{int(round(pct))}% used"
+        tw, _th = _text_wh(draw, pill_text, pill_font)
+        pill_w = tw + 14
+        pill_h = 20
+        pill_x = base_x + label_w + 10
+        pill_y = ry + 1
+        draw.rounded_rectangle(
+            (pill_x, pill_y, pill_x + pill_w, pill_y + pill_h),
+            radius=10, fill=C.BAR_BG,
+        )
+        _text(draw, (pill_x + pill_w / 2, pill_y + pill_h / 2), pill_text,
+              font=pill_font, fill=(_GO_CRIT if limited else C.VALUE_DIM),
+              anchor="mm")
+
+        resets_at = float(getattr(meter, "resets_at", 0.0) or 0.0)
+        reset_text = format_resets_in(resets_at, now=now)
+        _text(draw, (base_right, label_base), reset_text,
+              font=small_font,
+              fill=(_GO_CRIT if limited else C.VALUE_DIM), anchor="rs")
+
+        bar_y = ry + 30
+        bar_h = 8
+        draw.rounded_rectangle(
+            (base_x, bar_y, base_x + bar_w, bar_y + bar_h),
+            radius=4, fill=C.BAR_BG,
+        )
+        fill_w = int(round(bar_w * (pct / 100.0)))
+        if fill_w > 0:
+            fill_w = max(4, min(bar_w, fill_w))
+            if limited or pct >= 100.0:
+                fill_color = _GO_CRIT
+            elif pct >= _GO_WARN_PCT:
+                fill_color = _GO_WARN
+            else:
+                fill_color = C.BAR_FILL
+            draw.rounded_rectangle(
+                (base_x, bar_y, base_x + fill_w, bar_y + bar_h),
+                radius=4, fill=fill_color,
+            )
+
+    last_fetch = float(getattr(go, "last_fetch", 0.0) or 0.0)
+    if last_fetch:
+        try:
+            stamp = "Updated " + datetime.fromtimestamp(last_fetch).strftime("%H:%M:%S")
+        except Exception:
+            stamp = ""
+        if stamp:
+            _text(draw, (base_x, y + h - 16), stamp,
+                  font=small_font, fill=C.VALUE_DIM, anchor="ls")
+
+
 def draw_top_tile(image: Image.Image, draw: ImageDraw.ImageDraw,
                   x: int, y: int, w: int, h: int,
                   snapshot: SensorSnapshot,
@@ -1246,6 +1405,8 @@ def draw_top_tile(image: Image.Image, draw: ImageDraw.ImageDraw,
     ``top_tile_mode`` is one of:
         "weather"     — draw_greeting_tile (original layout).
         "air_quality" — draw_air_quality_tile (greeting + AQI + PM2.5/PM10).
+        "pings"       — draw_pings_tile (ping/curl target grid).
+        "opencode_go" — draw_opencode_go_tile (usage limits).
 
     Unknown modes fall back to weather so a typo in config.toml never
     breaks the dashboard.
@@ -1260,6 +1421,10 @@ def draw_top_tile(image: Image.Image, draw: ImageDraw.ImageDraw,
         return
     if top_tile_mode == "pings":
         draw_pings_tile(image, draw, x, y, w, h, snapshot, greeting_name)
+        return
+    if top_tile_mode == "opencode_go":
+        draw_opencode_go_tile(image, draw, x, y, w, h, snapshot,
+                              greeting_name)
         return
     # Default: weather (also the safe fallback for unknown modes).
     draw_greeting_tile(image, draw, x, y, w, h, snapshot,

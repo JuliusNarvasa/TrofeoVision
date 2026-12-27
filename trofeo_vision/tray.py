@@ -7,6 +7,7 @@ and the user controls it from a right-click tray menu.
 Tray menu:
     Status: <state>          read-only label, reflects current state
     Restart                  kills this process + relaunches as admin
+    Preview                  toggles the live preview window
     Open log folder         opens ``<repo>/logs/`` in Explorer
     ─────
     Quit                    stops the render thread + closes USB + exits
@@ -20,6 +21,7 @@ from __future__ import annotations
 import ctypes
 import logging
 import logging.handlers
+import os
 import subprocess
 import threading
 import time
@@ -40,13 +42,21 @@ from .sensors_types import SensorSnapshot
 from .weather import WeatherClient, WeatherImages
 from .air_quality import AirQualityClient, AirQualityImages
 from .pings import PingsClient
+from .opencode_go import OpenCodeGoClient
+from .preview import PreviewController
 from .settings_dialog import open_settings
+from .priority import boost_process, boost_thread
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 LOG_DIR = REPO_ROOT / "logs"
 LOG_FILE = LOG_DIR / "trofeo_vision.log"
 START_BAT = REPO_ROOT / "start.bat"
+# Heartbeat file — the out-of-process supervisor (``supervisor.py``)
+# checks its mtime to notice a *hung* render thread (the process is
+# alive but the LCD has gone blank). Touched by the render loop.
+HEARTBEAT_FILE = LOG_DIR / "heartbeat.txt"
+HEARTBEAT_INTERVAL_S = 5.0
 # Registered autostart task (root folder) whose action is ``start.bat``
 # with RunLevel=HighestAvailable — the silent, always-admin relaunch
 # channel for Restart. See AGENTS.md → AUTOSTART.
@@ -146,6 +156,14 @@ class TrayApp:
     ACCESS_DENIED_LONG_BACKOFF_S = 10.0
     ACCESS_DENIED_GIVEUP_THRESHOLD = 60
 
+    # ── Render-loop self-healing ───────────────────────────────────────────
+    # If an exception escapes the render loop, rebuild it in-process
+    # (fresh SensorReader + Driver + renderer) instead of leaving a
+    # dead dashboard behind a live tray icon. Three attempts, three
+    # seconds apart — after that the error is surfaced in the tray.
+    RENDER_LOOP_MAX_ATTEMPTS = 3
+    RENDER_LOOP_RETRY_S = 3.0
+
     def __init__(self, cfg: Config, rate: Optional[float] = None,
                  verbose: bool = False):
         self.cfg = cfg
@@ -173,6 +191,10 @@ class TrayApp:
         # so a double-click can't spawn two new instances. Cleared only
         # if the spawn itself failed (so the user can retry).
         self._restarting = False
+        # Heartbeat throttle timestamp (monotonic). See _touch_heartbeat.
+        self._heartbeat_at: float = 0.0
+        # Last state written into the heartbeat file.
+        self._heartbeat_state: str = ""
 
         self._render_thread: Optional[threading.Thread] = None
         self._sensors: Optional[SensorReader] = None
@@ -188,6 +210,53 @@ class TrayApp:
         self._icon_image = build_icon()
         self._menu = self._build_menu()
         self._icon: Optional[pystray.Icon] = None
+
+        # Live preview window ("what is being sent to the USB display").
+        # The render thread hands every frame to it; the window lives on
+        # its own thread and is opened/closed from the tray menu.
+        self._preview = PreviewController()
+
+    # ── Heartbeat (hang detection by the supervisor) ─────────────────────
+    def _touch_heartbeat(self, state: Optional[str] = None,
+                         force: bool = False) -> None:
+        """Update the heartbeat file (mtime + current state).
+
+        The out-of-process supervisor (``supervisor.py``) watches this
+        file to tell "the render thread is alive" apart from "the
+        process is alive but the render thread is wedged" — the second
+        case blanks the LCD with no visible error.
+
+        The file also carries the app's current state, so the
+        supervisor can tell a *wedged* dashboard from one that
+        deliberately stopped pushing (e.g. "error: USB unreachable").
+        The latter must be left alone: the tray shows the error and
+        the user decides what to do.
+
+        Cheap by design: ``os.utime`` only touches the timestamp, and
+        the content is rewritten only when the state changes.
+        """
+        now = time.monotonic()
+        if not force and (now - self._heartbeat_at) < HEARTBEAT_INTERVAL_S:
+            return
+        self._heartbeat_at = now
+        try:
+            LOG_DIR.mkdir(parents=True, exist_ok=True)
+            if state is not None and state != self._heartbeat_state:
+                self._heartbeat_state = state
+                HEARTBEAT_FILE.write_text(
+                    f"state={state}\nupdated {time.strftime('%Y-%m-%d %H:%M:%S')}\n",
+                    encoding="utf-8",
+                )
+            elif not HEARTBEAT_FILE.exists():
+                HEARTBEAT_FILE.write_text(
+                    f"state={state or self.STATE_STARTING}\n"
+                    f"started {time.strftime('%Y-%m-%d %H:%M:%S')}\n",
+                    encoding="utf-8",
+                )
+            else:
+                os.utime(HEARTBEAT_FILE, None)
+        except Exception:  # noqa: BLE001 — heartbeat must never break frames
+            pass
 
     # ── Menu ─────────────────────────────────────────────────────────────
     def _build_menu(self) -> Menu:
@@ -219,7 +288,12 @@ class TrayApp:
             MenuItem("Pings", lambda i, it: self._on_choose_top_tile("pings"),
                      radio=True,
                      checked=lambda _: self._safe_top_tile_mode() == "pings"),
+            MenuItem("OpenCode Go", lambda i, it: self._on_choose_top_tile("opencode_go"),
+                     radio=True,
+                     checked=lambda _: self._safe_top_tile_mode() == "opencode_go"),
             Menu.SEPARATOR,
+            MenuItem("Preview", self._on_preview, radio=True,
+                     checked=lambda _: self._preview.is_open()),
             MenuItem("Settings…", self._on_settings),
             Menu.SEPARATOR,
             MenuItem("Open log folder", self._on_open_log),
@@ -263,6 +337,7 @@ class TrayApp:
         with self._lock:
             self._state = new_state
             self._error_msg = error_msg
+        self._preview.publish_state(new_state, error_msg)
         self._refresh_menu()
 
     def _refresh_menu(self) -> None:
@@ -279,7 +354,7 @@ class TrayApp:
         USB churn, no driver close/reopen, no restart. Persistence
         happens via ``Config.save()`` so the choice survives a relaunch.
         """
-        if mode not in ("weather", "air_quality", "pings"):
+        if mode not in ("weather", "air_quality", "pings", "opencode_go"):
             log.warning("Ignoring unknown top-tile mode: %s", mode)
             return
         with self._lock:
@@ -295,6 +370,7 @@ class TrayApp:
                 weather=self.cfg.weather,
                 air_quality=self.cfg.air_quality,
                 pings=self.cfg.pings,
+                opencode_go=self.cfg.opencode_go,
                 top_tile=TopTileConfig(mode=mode),
                 greeting=self.cfg.greeting,
                 display=self.cfg.display,
@@ -306,6 +382,16 @@ class TrayApp:
         except Exception:  # noqa: BLE001
             log.exception("Failed to persist top_tile mode to config.toml "
                           "(the choice still applies for this session)")
+        self._refresh_menu()
+
+    def _on_preview(self, _icon, _item) -> None:
+        """Tray 'Preview': toggle the live preview window.
+
+        The window builds its own Tk root on a worker thread (same
+        contract as the settings dialog), so this callback only flips a
+        flag and spawns that thread — the Win32 message loop stays free.
+        """
+        self._preview.toggle()
         self._refresh_menu()
 
     def _on_settings(self, _icon, _item) -> None:
@@ -349,6 +435,10 @@ class TrayApp:
                 self.pings_client = PingsClient(new_cfg.pings)
             except Exception:  # noqa: BLE001
                 log.exception("Failed to rebuild pings client")
+            try:
+                self.opencode_go_client = OpenCodeGoClient(new_cfg.opencode_go)
+            except Exception:  # noqa: BLE001
+                log.exception("Failed to rebuild OpenCode Go client")
             try:
                 assets_dir = (Path(new_cfg.weather.assets_dir)
                               if new_cfg.weather.assets_dir
@@ -486,7 +576,51 @@ class TrayApp:
             self._render_thread.join(timeout=3.0)
 
     def _render_loop(self) -> None:
-        """Background thread: drives sensors + renderer + USB push."""
+        """Background thread: drives sensors + renderer + USB push.
+
+        Wraps :meth:`_render_once` in a bounded retry loop. If an
+        exception escapes the render loop (the per-frame guards catch
+        almost everything, so this is rare) the loop is rebuilt
+        in-process — fresh SensorReader, fresh Driver, fresh renderer —
+        instead of leaving a dead dashboard behind a live tray icon.
+        Rebuilding matters: the usual cause is wedged native state
+        (LibreHardwareMonitor / .NET) that a fresh reader can clear.
+
+        A *clean* return from :meth:`_render_once` means the loop
+        stopped on purpose (user asked to stop, or the USB watchdog
+        gave up and the tray is showing the error) — no retry then.
+        """
+        boost_thread()
+        self._touch_heartbeat(state=self.STATE_STARTING, force=True)
+        for attempt in range(1, self.RENDER_LOOP_MAX_ATTEMPTS + 1):
+            try:
+                self._render_once()
+                return
+            except Exception as e:  # noqa: BLE001
+                log.exception("Render loop crashed (attempt %d/%d)",
+                              attempt, self.RENDER_LOOP_MAX_ATTEMPTS)
+                if attempt >= self.RENDER_LOOP_MAX_ATTEMPTS:
+                    log.error("Render loop failed %d times in a row — "
+                              "giving up (tray shows the error)",
+                              attempt)
+                    self._set_state(self.STATE_ERROR, f"{type(e).__name__}: {e}")
+                    self._touch_heartbeat(state=self.STATE_ERROR, force=True)
+                    return
+                log.info("Restarting the render loop in %.0f s", self.RENDER_LOOP_RETRY_S)
+                self._stop_evt.wait(self.RENDER_LOOP_RETRY_S)
+                if self._stop_evt.is_set():
+                    return
+                self._set_state(self.STATE_STARTING)
+                self._touch_heartbeat(state=self.STATE_STARTING, force=True)
+                # The power monitor was stopped by the cleanup that
+                # ran with the failed attempt — bring it back.
+                try:
+                    self._power.start()
+                except Exception:  # noqa: BLE001
+                    log.exception("Could not restart the power monitor")
+
+    def _render_once(self) -> None:
+        """One pass of the render loop (sensors + renderer + USB push)."""
         try:
             self._set_state(self.STATE_STARTING)
 
@@ -496,6 +630,7 @@ class TrayApp:
             self.weather_client = WeatherClient(self.cfg.weather)
             self.air_quality_client = AirQualityClient(self.cfg.air_quality)
             self.pings_client = PingsClient(self.cfg.pings)
+            self.opencode_go_client = OpenCodeGoClient(self.cfg.opencode_go)
             assets_dir = (Path(self.cfg.weather.assets_dir)
                           if self.cfg.weather.assets_dir
                           else WeatherImages.default_assets_dir())
@@ -522,12 +657,17 @@ class TrayApp:
 
             self._set_state(self.STATE_RUNNING)
             log.info("Live push started at %.1f fps", self.rate)
+            self._preview.set_fps(self.rate)
 
             sleep_s = 1.0 / max(0.1, self.rate)
             # snapshot_with_weather lives in main.py — duplicate the small
             # bit we need rather than import main (which pulls in argparse
             # + signal handlers designed for console mode).
             while not self._stop_evt.is_set():
+                # The render thread is alive — let the supervisor know.
+                # Checked before the frame work so a hang inside the
+                # sensor read or the USB push still shows up as stale.
+                self._touch_heartbeat(state=self._safe_state())
                 # ── Power events ────────────────────────────────────────
                 # Check suspend/resume between frames. Suspend fires BEFORE
                 # the USB stack goes down, so we can release the device
@@ -584,6 +724,7 @@ class TrayApp:
                             weather=fresh_weather,
                             air_quality=snap.air_quality,
                             pings=snap.pings,
+                            opencode_go=snap.opencode_go,
                         )
                     if (not hasattr(snap.air_quality, "available")
                             or not snap.air_quality.available):
@@ -600,6 +741,7 @@ class TrayApp:
                             weather=snap.weather,
                             air_quality=fresh_aq,
                             pings=snap.pings,
+                            opencode_go=snap.opencode_go,
                         )
                     if (not hasattr(snap.pings, "available")
                             or not snap.pings.available):
@@ -616,6 +758,24 @@ class TrayApp:
                             weather=snap.weather,
                             air_quality=snap.air_quality,
                             pings=fresh_pings,
+                            opencode_go=snap.opencode_go,
+                        )
+                    if (not hasattr(snap.opencode_go, "available")
+                            or not snap.opencode_go.available):
+                        try:
+                            fresh_go = self.opencode_go_client.get()
+                        except Exception as e:  # noqa: BLE001
+                            log.warning("OpenCode Go usage get() raised (%s) — "
+                                        "keeping previous value", e)
+                            fresh_go = snap.opencode_go
+                        snap = SensorSnapshot(
+                            timestamp=snap.timestamp,
+                            cpu=snap.cpu, gpu=snap.gpu, mem=snap.mem,
+                            net=snap.net,
+                            weather=snap.weather,
+                            air_quality=snap.air_quality,
+                            pings=snap.pings,
+                            opencode_go=fresh_go,
                         )
                     history.push(snap)
                     # self.cfg.top_tile.mode is the source of truth — it
@@ -630,8 +790,30 @@ class TrayApp:
                         top_tile_mode=self.cfg.top_tile.mode,
                         air_quality_images=self.air_quality_images,
                     )
+                    # Hand the freshly rendered frame to the preview
+                    # window (copy-free: the renderer builds a new image
+                    # every frame). Published before the push so the
+                    # mirror updates even when USB is retrying.
+                    self._preview.publish(renderer.image)
                     jpeg = driver.encode_jpeg(renderer.image)
-                    stats = driver.push_frame(jpeg)
+                    # Retry the push a few times in place before escalating
+                    # to a full close/reopen. A transient timeout under CPU
+                    # load (or a slow device ACK) must not blank the LCD for
+                    # the 2s+ reconnect gap.
+                    _pushed = False
+                    for _attempt in range(3):
+                        try:
+                            stats = driver.push_frame(jpeg)
+                            _pushed = True
+                            break
+                        except DriverError as _pe:
+                            log.warning("USB push attempt %d/3 failed: %s",
+                                        _attempt + 1, _pe)
+                            if _attempt < 2:
+                                time.sleep(0.2)
+                    if not _pushed:
+                        raise DriverError("USB push failed after 3 attempts")
+                    self._preview.publish_stats(stats)
                     log.debug("Frame: %d chunks, %d bytes, %.1f ms",
                               stats.chunks, stats.bytes, stats.duration_ms)
                 except DriverError as e:
@@ -669,13 +851,14 @@ class TrayApp:
                 # Sleep but stay responsive to stop.
                 self._interruptible_sleep(sleep_s)
 
-        except Exception as e:  # noqa: BLE001
-            log.exception("Render loop crashed")
-            self._set_state(self.STATE_ERROR, f"{type(e).__name__}: {e}")
         finally:
             self._cleanup()
             if self._safe_state() != self.STATE_ERROR:
                 self._set_state(self.STATE_STOPPED)
+            # Tell the supervisor what state we ended in. "error" means
+            # the app is alive and reporting a problem (the supervisor
+            # leaves it alone); anything else that goes stale is a hang.
+            self._touch_heartbeat(state=self._safe_state(), force=True)
             log.info("Render loop stopped")
 
     # ── Reconnect helpers (sleep/wake resilience) ─────────────────────────
@@ -699,6 +882,10 @@ class TrayApp:
             try:
                 driver.open()
             except DriverError as e:
+                # Still alive while waiting for the device — keep the
+                # heartbeat fresh so the supervisor doesn't mistake a
+                # long reconnect for a hang.
+                self._touch_heartbeat(state=self.STATE_RECONNECTING)
                 self._set_state(self.STATE_RECONNECTING, str(e))
 
                 # Track ACCESS DENIED specifically (errno 13). All other
@@ -838,6 +1025,10 @@ class TrayApp:
         until Quit is clicked (or the icon is stopped programmatically).
         """
         setup_logging(verbose=self.verbose)
+        # Keep the dashboard scheduled even when the CPU is pinned at 100%
+        # by other workloads — otherwise frames stop arriving and the LCD
+        # blanks. Best-effort; no-op off Windows.
+        boost_process()
         log.info("Trofeo Vision tray starting (rate=%.1f fps)", self.rate)
         self._start_render_thread()
         icon = pystray.Icon(
@@ -853,3 +1044,4 @@ class TrayApp:
             self._stop_evt.set()
             self._stop_render_thread()
             self._cleanup()
+            self._preview.close()

@@ -25,10 +25,13 @@ from .driver import Driver, DriverError
 from .history import HistoryBuffer
 from .renderer import Renderer
 from .sensors import SensorReader
-from .sensors_types import SensorSnapshot, WeatherStats, AirQualityStats, PingsStats
+from .priority import boost_process, boost_thread
+from .sensors_types import (SensorSnapshot, WeatherStats, AirQualityStats,
+                            PingsStats, GoUsageStats)
 from .weather import WeatherClient, WeatherImages
 from .air_quality import AirQualityClient, AirQualityImages
 from .pings import PingsClient
+from .opencode_go import OpenCodeGoClient
 
 
 log = logging.getLogger("trofeo_vision")
@@ -91,9 +94,19 @@ def _safe_pings_get(pings: PingsClient, fallback: PingsStats) -> PingsStats:
         return fallback
 
 
+def _safe_opencode_go_get(client: OpenCodeGoClient,
+                          fallback: GoUsageStats) -> GoUsageStats:
+    try:
+        return client.get()
+    except Exception as e:  # noqa: BLE001
+        log.warning("OpenCode Go usage get() raised (%s) — keeping previous value", e)
+        return fallback
+
+
 def snapshot_with_weather(sensors: SensorReader, weather: WeatherClient,
                           air_quality: AirQualityClient,
-                          pings: PingsClient) -> SensorSnapshot:
+                          pings: PingsClient,
+                          opencode_go: OpenCodeGoClient) -> SensorSnapshot:
     snap = sensors.snapshot
     if not isinstance(snap.weather, WeatherStats) or not snap.weather.available:
         snap = SensorSnapshot(
@@ -103,6 +116,7 @@ def snapshot_with_weather(sensors: SensorReader, weather: WeatherClient,
             weather=_safe_weather_get(weather, snap.weather),
             air_quality=snap.air_quality,
             pings=snap.pings,
+            opencode_go=snap.opencode_go,
         )
     if not isinstance(snap.air_quality, AirQualityStats) or not snap.air_quality.available:
         snap = SensorSnapshot(
@@ -112,6 +126,7 @@ def snapshot_with_weather(sensors: SensorReader, weather: WeatherClient,
             weather=snap.weather,
             air_quality=_safe_air_quality_get(air_quality, snap.air_quality),
             pings=snap.pings,
+            opencode_go=snap.opencode_go,
         )
     if not isinstance(snap.pings, PingsStats) or not snap.pings.available:
         snap = SensorSnapshot(
@@ -121,6 +136,18 @@ def snapshot_with_weather(sensors: SensorReader, weather: WeatherClient,
             weather=snap.weather,
             air_quality=snap.air_quality,
             pings=_safe_pings_get(pings, snap.pings),
+            opencode_go=snap.opencode_go,
+        )
+    if (not isinstance(snap.opencode_go, GoUsageStats)
+            or not snap.opencode_go.available):
+        snap = SensorSnapshot(
+            timestamp=snap.timestamp,
+            cpu=snap.cpu, gpu=snap.gpu, mem=snap.mem,
+            net=snap.net,
+            weather=snap.weather,
+            air_quality=snap.air_quality,
+            pings=snap.pings,
+            opencode_go=_safe_opencode_go_get(opencode_go, snap.opencode_go),
         )
     return snap
 
@@ -131,6 +158,7 @@ def run_dry(args, cfg: Config) -> int:
     weather = WeatherClient(cfg.weather)
     air_quality = AirQualityClient(cfg.air_quality)
     pings = PingsClient(cfg.pings)
+    opencode_go = OpenCodeGoClient(cfg.opencode_go)
     weather_images = _make_weather_images(cfg)
     air_quality_images = _make_air_quality_images(cfg)
     history = HistoryBuffer()
@@ -138,7 +166,8 @@ def run_dry(args, cfg: Config) -> int:
     try:
         if args.once:
             time.sleep(0.5)
-            snap = snapshot_with_weather(sensors, weather, air_quality, pings)
+            snap = snapshot_with_weather(sensors, weather, air_quality, pings,
+                                         opencode_go)
             history.push(snap)
             r = Renderer(cfg.display.width, cfg.display.height)
             img = r.render(snap, history=history,
@@ -162,7 +191,8 @@ def run_dry(args, cfg: Config) -> int:
         log.info("Dry-run at %.1f fps, saving frames to %s", rate, args.out_dir)
         idx = 0
         while True:
-            snap = snapshot_with_weather(sensors, weather, air_quality, pings)
+            snap = snapshot_with_weather(sensors, weather, air_quality, pings,
+                                         opencode_go)
             history.push(snap)
             r = Renderer(cfg.display.width, cfg.display.height)
             r.render(snap, history=history,
@@ -188,10 +218,14 @@ def run_dry(args, cfg: Config) -> int:
 
 
 def run_live(args, cfg: Config) -> int:
+    # Keep pushing frames even when the CPU is pinned at 100%.
+    boost_process()
+    boost_thread()
     sensors = SensorReader(interval=cfg.usb.sensor_refresh_seconds, enable_lhm=not args.no_lhm)
     weather = WeatherClient(cfg.weather)
     air_quality = AirQualityClient(cfg.air_quality)
     pings = PingsClient(cfg.pings)
+    opencode_go = OpenCodeGoClient(cfg.opencode_go)
     weather_images = _make_weather_images(cfg)
     air_quality_images = _make_air_quality_images(cfg)
     history = HistoryBuffer()
@@ -221,7 +255,8 @@ def run_live(args, cfg: Config) -> int:
     try:
         if args.once:
             time.sleep(0.5)  # let one sensor tick happen
-            snap = snapshot_with_weather(sensors, weather, air_quality, pings)
+            snap = snapshot_with_weather(sensors, weather, air_quality, pings,
+                                         opencode_go)
             history.push(snap)
             renderer.render(snap, history=history,
                             greeting_name=cfg.greeting.name,
@@ -242,7 +277,8 @@ def run_live(args, cfg: Config) -> int:
         log.info("Pushing frames at %.1f fps", rate)
         while not stop["flag"]:
             try:
-                snap = snapshot_with_weather(sensors, weather, air_quality, pings)
+                snap = snapshot_with_weather(sensors, weather, air_quality, pings,
+                                             opencode_go)
                 history.push(snap)
                 renderer.render(snap, history=history,
                                 greeting_name=cfg.greeting.name,
@@ -252,7 +288,22 @@ def run_live(args, cfg: Config) -> int:
                                 air_quality_images=air_quality_images)
                 # Use driver.encode_jpeg() — rotates for the LCD orientation.
                 jpeg = driver.encode_jpeg(renderer.image)
-                stats = driver.push_frame(jpeg)
+                # Retry the push in place before escalating to a full
+                # close/reopen, so a transient timeout under CPU load
+                # doesn't blank the LCD for the reconnect gap.
+                _pushed = False
+                for _attempt in range(3):
+                    try:
+                        stats = driver.push_frame(jpeg)
+                        _pushed = True
+                        break
+                    except DriverError as _pe:
+                        log.warning("USB push attempt %d/3 failed: %s",
+                                    _attempt + 1, _pe)
+                        if _attempt < 2:
+                            time.sleep(0.2)
+                if not _pushed:
+                    raise DriverError("USB push failed after 3 attempts")
                 log.debug("Frame sent: %d chunks, %d bytes, %.1f ms",
                           stats.chunks, stats.bytes, stats.duration_ms)
             except DriverError as e:
@@ -345,6 +396,8 @@ def main() -> int:
             usb=cfg.usb,
             weather=cfg.weather,
             air_quality=cfg.air_quality,
+            pings=cfg.pings,
+            opencode_go=cfg.opencode_go,
             top_tile=cfg.top_tile,
             greeting=cfg.greeting,
             display=cfg.display,
